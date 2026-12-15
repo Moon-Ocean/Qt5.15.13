@@ -872,12 +872,16 @@ QList<QByteArray> QMacPasteboardMimeTiff::convertFromMime(const QString &mime, Q
         return QList<QByteArray>();
 
     QImage img = qvariant_cast<QImage>(variant);
+    QCFType<CGImageRef> image = qt_mac_toCGImage(img);
+    if (!image)
+        return QList<QByteArray>();
+
     NSDictionary *props = @{
         static_cast<NSString *>(kCGImagePropertyPixelWidth): @(img.width()),
         static_cast<NSString *>(kCGImagePropertyPixelHeight): @(img.height())
     };
 
-    CGImageDestinationAddImage(imageDestination, qt_mac_toCGImage(img), static_cast<CFDictionaryRef>(props));
+    CGImageDestinationAddImage(imageDestination, image, static_cast<CFDictionaryRef>(props));
     CGImageDestinationFinalize(imageDestination);
 
     return QList<QByteArray>() << QByteArray::fromCFData(data);
