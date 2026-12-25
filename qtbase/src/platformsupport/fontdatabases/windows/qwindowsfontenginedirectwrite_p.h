@@ -56,6 +56,7 @@
 #ifndef QT_NO_DIRECTWRITE
 
 #include <QtGui/private/qfontengine_p.h>
+#include <QtCore/QScopedPointer>
 #include <QtCore/QSharedPointer>
 
 struct IDWriteFont;
@@ -157,6 +158,8 @@ private:
     QString m_uniqueFamilyName;
     QFont::HintingPreference m_renderingHint = QFont::PreferDefaultHinting;
     bool m_adaptiveSmoothing = false;
+    struct AdvanceCache;
+    QScopedPointer<AdvanceCache> m_advanceCache;
 };
 
 QT_END_NAMESPACE

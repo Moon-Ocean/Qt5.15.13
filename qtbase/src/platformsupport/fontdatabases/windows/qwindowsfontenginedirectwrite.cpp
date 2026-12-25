@@ -203,6 +203,36 @@ static DWRITE_RENDERING_MODE hintingPreferenceToRenderingMode(QFont::HintingPref
     }
 }
 
+// HarfBuzz asks for nominal advances one glyph at a time. Keep the unscaled
+// widths for this face even when DirectWrite evicts its internal metrics.
+// Allocate pages on demand so a few high glyph IDs don't require a full table.
+struct QWindowsFontEngineDirectWrite::AdvanceCache
+{
+    struct Page {
+        // Zero means absent. A zero-width mark is cached as 1.
+        UINT32 entries[256] = {};
+    };
+    QScopedPointer<Page> pages[256];
+
+    bool lookup(UINT16 glyph, UINT32 *width) const
+    {
+        const Page *page = pages[glyph >> 8].data();
+        const UINT32 entry = page ? page->entries[glyph & 0xff] : 0;
+        if (!entry)
+            return false;
+        *width = entry - 1;
+        return true;
+    }
+
+    void insert(UINT16 glyph, UINT32 width)
+    {
+        auto &page = pages[glyph >> 8];
+        if (!page)
+            page.reset(new Page);
+        page->entries[glyph & 0xff] = width + 1;
+    }
+};
+
 /*!
     \class QWindowsFontEngineDirectWrite
     \brief Windows font engine using Direct Write.
@@ -475,14 +505,28 @@ void QWindowsFontEngineDirectWrite::recalcAdvances(QGlyphLayout *glyphs, QFontEn
 {
     QVarLengthArray<UINT16> glyphIndices(glyphs->numGlyphs);
 
-    // ### Caching?
     for(int i=0; i<glyphs->numGlyphs; i++)
         glyphIndices[i] = UINT16(glyphs->glyphs[i]);
 
     QVarLengthArray<DWRITE_GLYPH_METRICS> glyphMetrics(glyphIndices.size());
-    HRESULT hr = m_directWriteFontFace->GetDesignGlyphMetrics(glyphIndices.data(),
-                                                              glyphIndices.size(),
-                                                              glyphMetrics.data());
+    int cached = 0;
+    if (m_advanceCache) {
+        while (cached < glyphIndices.size()
+               && m_advanceCache->lookup(glyphIndices[cached], &glyphMetrics[cached].advanceWidth))
+            ++cached;
+    }
+    // Only advanceWidth is used below. Keep the batched DirectWrite call
+    // for misses, and never publish results from a failed call.
+    HRESULT hr = S_OK;
+    if (cached < glyphIndices.size()) {
+        hr = m_directWriteFontFace->GetDesignGlyphMetrics(glyphIndices.data() + cached,
+                                                          glyphIndices.size() - cached,
+                                                          glyphMetrics.data() + cached);
+        if (SUCCEEDED(hr) && m_advanceCache) {
+            for (int i = cached; i < glyphIndices.size(); ++i)
+                m_advanceCache->insert(glyphIndices[i], glyphMetrics[i].advanceWidth);
+        }
+    }
     if (SUCCEEDED(hr)) {
         qreal stretch = fontDef.stretch != QFont::AnyStretch ? fontDef.stretch / 100.0 : 1.0;
         if (m_adaptiveSmoothing && m_unitsPerEm > 0) {
@@ -1001,6 +1045,8 @@ QT_WARNING_DISABLE_DEPRECATED
         return;
 QT_WARNING_POP
     m_adaptiveSmoothing = true;
+    if (m_unitsPerEm > 0 && !m_advanceCache)
+        m_advanceCache.reset(new AdvanceCache);
     m_subPixelPositionCount = 4;
     QVariantMap features;
     features.insert(QStringLiteral("rawTextCoverage"), true);
