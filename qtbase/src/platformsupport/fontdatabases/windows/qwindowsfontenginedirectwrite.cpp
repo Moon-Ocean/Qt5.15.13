@@ -43,6 +43,7 @@
 #include "qwindowsfontdatabase_p.h"
 
 #include <QtCore/QtEndian>
+#include <QtCore/qscopeguard.h>
 #include <QtCore/QVarLengthArray>
 #include <QtCore/QFile>
 #include <private/qstringiterator_p.h>
@@ -835,10 +836,10 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                 );
 
     if (SUCCEEDED(hr)) {
+        const auto releaseAnalysis = qScopeGuard([glyphAnalysis] { glyphAnalysis->Release(); });
         RECT rect;
-        glyphAnalysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &rect);
-
-        if (rect.top == rect.bottom || rect.left == rect.right)
+        if (FAILED(glyphAnalysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &rect))
+                || rect.top == rect.bottom || rect.left == rect.right)
             return QImage();
 
         QRect boundingRect = QRect(QPoint(rect.left - margin,
@@ -855,6 +856,12 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
         HRESULT hr = DWRITE_E_NOCOLOR;
         IDWriteColorGlyphRunEnumerator *enumerator = 0;
         IDWriteFactory2 *factory2 = nullptr;
+        const auto releaseColorResources = qScopeGuard([&] {
+            if (enumerator)
+                enumerator->Release();
+            if (factory2)
+                factory2->Release();
+        });
         if (glyphFormat == QFontEngine::Format_ARGB
                 && SUCCEEDED(m_fontEngineData->directWriteFactory->QueryInterface(__uuidof(IDWriteFactory2),
                                                                                   reinterpret_cast<void **>(&factory2)))) {
@@ -880,6 +887,13 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
 
         if (SUCCEEDED(hr)) {
             while (SUCCEEDED(hr) && ok) {
+                hr = enumerator->MoveNext(&ok);
+                if (FAILED(hr)) {
+                    qErrnoWarning(hr, "%s: IDWriteColorGlyphRunEnumerator::MoveNext failed", __FUNCTION__);
+                    break;
+                }
+                if (!ok)
+                    break;
                 const DWRITE_COLOR_GLYPH_RUN *colorGlyphRun = 0;
                 hr = enumerator->GetCurrentRun(&colorGlyphRun);
                 if (FAILED(hr)) { // No colored runs, only outline
@@ -925,12 +939,6 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                                    boundingRect);
                 }
                 colorGlyphsAnalysis->Release();
-
-                hr = enumerator->MoveNext(&ok);
-                if (FAILED(hr)) {
-                    qErrnoWarning(hr, "%s: IDWriteColorGlyphRunEnumerator::MoveNext failed", __FUNCTION__);
-                    break;
-                }
             }
         } else
 #endif
@@ -954,7 +962,6 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                            boundingRect);
         }
 
-        glyphAnalysis->Release();
         return image;
     } else {
         qErrnoWarning(hr, "%s: CreateGlyphRunAnalysis failed", __FUNCTION__);
@@ -1032,7 +1039,6 @@ void QWindowsFontEngineDirectWrite::renderGlyphRun(QImage *destination,
             qErrnoWarning("%s: CreateAlphaTexture failed", __FUNCTION__);
         }
     } else {
-        glyphAnalysis->Release();
         qWarning("%s: Glyph has no bounds", __FUNCTION__);
     }
 }
