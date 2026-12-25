@@ -1010,16 +1010,32 @@ void QFont::setPixelSize(int pixelSize)
         return;
     }
 
-    if ((resolve_mask & QFont::SizeResolved) && d->request.pixelSize == qreal(pixelSize))
+    QFontPrivate::setPixelSize(*this, pixelSize);
+}
+
+void QFontPrivate::setPixelSize(QFont &font, qreal pixels)
+{
+    if ((font.resolve_mask & QFont::SizeResolved) && font.d->request.pixelSize == pixels)
         return;
 
-    detach();
-
-    d->request.pixelSize = pixelSize;
-    d->request.pointSize = -1;
-
-    resolve_mask |= QFont::SizeResolved;
+    font.detach();
+    font.d->request.pixelSize = pixels;
+    font.d->request.pointSize = -1;
+    font.resolve_mask |= QFont::SizeResolved;
 }
+
+#ifdef Q_OS_WIN
+// Optional entry point for clients built against the stock Qt 5 headers.
+// Keep the pixel size independent of paint-device DPI and bound precision
+// to the same 26.6 fixed point grid used by the text layout engine.
+extern "C" Q_GUI_EXPORT bool qt_pixpin_setFontPixelSizeF(QFont *font, qreal pixels)
+{
+    if (!font || !(pixels >= 1 && pixels <= 65535))
+        return false;
+    QFontPrivate::setPixelSize(*font, qRound(pixels * 64) / qreal(64));
+    return true;
+}
+#endif
 
 /*!
     Returns the pixel size of the font if it was set with
@@ -1030,7 +1046,7 @@ void QFont::setPixelSize(int pixelSize)
 */
 int QFont::pixelSize() const
 {
-    return d->request.pixelSize;
+    return qRound(d->request.pixelSize);
 }
 
 /*!
@@ -2343,7 +2359,7 @@ QDataStream &operator<<(QDataStream &s, const QFont &font)
     if (s.version() >= QDataStream::Qt_4_0) {
         // 4.0
         double pointSize = font.d->request.pointSize;
-        qint32 pixelSize = font.d->request.pixelSize;
+        qint32 pixelSize = font.pixelSize();
         s << pointSize;
         s << pixelSize;
     } else if (s.version() <= 3) {
@@ -2354,7 +2370,7 @@ QDataStream &operator<<(QDataStream &s, const QFont &font)
         s << pointSize;
     } else {
         s << (qint16) (font.d->request.pointSize * 10);
-        s << (qint16) font.d->request.pixelSize;
+        s << (qint16) font.pixelSize();
     }
 
     s << (quint8) font.d->request.styleHint;
@@ -2650,7 +2666,7 @@ int QFontInfo::pixelSize() const
 {
     QFontEngine *engine = d->engineForScript(QChar::Script_Common);
     Q_ASSERT(engine != nullptr);
-    return engine->fontDef.pixelSize;
+    return qRound(engine->fontDef.pixelSize);
 }
 
 /*!

@@ -471,7 +471,7 @@ QFontEngine::FaceId QWindowsFontEngineDirectWrite::faceId() const
     return m_faceId;
 }
 
-void QWindowsFontEngineDirectWrite::recalcAdvances(QGlyphLayout *glyphs, QFontEngine::ShaperFlags) const
+void QWindowsFontEngineDirectWrite::recalcAdvances(QGlyphLayout *glyphs, QFontEngine::ShaperFlags flags) const
 {
     QVarLengthArray<UINT16> glyphIndices(glyphs->numGlyphs);
 
@@ -485,8 +485,60 @@ void QWindowsFontEngineDirectWrite::recalcAdvances(QGlyphLayout *glyphs, QFontEn
                                                               glyphMetrics.data());
     if (SUCCEEDED(hr)) {
         qreal stretch = fontDef.stretch != QFont::AnyStretch ? fontDef.stretch / 100.0 : 1.0;
-        for (int i = 0; i < glyphs->numGlyphs; ++i)
-            glyphs->advances[i] = DESIGN_TO_LOGICAL(glyphMetrics[i].advanceWidth * stretch);
+        if (m_adaptiveSmoothing && m_unitsPerEm > 0) {
+            // QFixed::fromReal truncates. Round to the nearest 1/64 pixel
+            // instead so fractional advances don't drift left along a run.
+            const qreal scale = 64 * stretch * fontDef.pixelSize / m_unitsPerEm;
+            if (flags & QFontEngine::CorrectAdvanceRounding) {
+                // Retain shaping and kerning. Carry discarded fractions along
+                // the run so a glyph origin never crosses a quarter-pixel
+                // boundary before its exact design position does.
+                qreal remainder = 0;
+#if defined(QT_USE_DIRECTWRITE2)
+                QVarLengthArray<INT32> pairAdjustments;
+                bool checkedPairs = false;
+#endif
+                for (int i = 0; i < glyphs->numGlyphs; ++i) {
+                    if (glyphs->attributes[i].dontPrint || glyphs->advances[i] <= QFixed())
+                        continue;
+                    const qreal exact = glyphMetrics[i].advanceWidth * scale;
+                    remainder += exact - qRound(exact);
+#if defined(QT_USE_DIRECTWRITE2)
+                    // Consult the design pair only when the shaper applied
+                    // an adjustment. Never add a second kerning amount.
+                    const int applied = glyphs->advances[i].value() - qRound(exact);
+                    if (applied && i + 1 < glyphs->numGlyphs) {
+                        if (!checkedPairs) {
+                            checkedPairs = true;
+                            IDWriteFontFace1 *face = nullptr;
+                            if (SUCCEEDED(m_directWriteFontFace->QueryInterface(__uuidof(IDWriteFontFace1),
+                                                                               reinterpret_cast<void **>(&face)))) {
+                                pairAdjustments.resize(glyphIndices.size());
+                                if (FAILED(face->GetKerningPairAdjustments(glyphIndices.size(), glyphIndices.constData(),
+                                                                            pairAdjustments.data())))
+                                    pairAdjustments.clear();
+                                face->Release();
+                            }
+                        }
+                        if (!pairAdjustments.isEmpty()) {
+                            const qreal adjustment = pairAdjustments[i] * scale;
+                            if (qAbs(adjustment - applied) <= 0.5)
+                                remainder += adjustment - applied;
+                        }
+                    }
+#endif
+                    const int carry = qFloor(remainder);
+                    glyphs->advances[i] += QFixed::fromFixed(carry);
+                    remainder -= carry;
+                }
+                return;
+            }
+            for (int i = 0; i < glyphs->numGlyphs; ++i)
+                glyphs->advances[i] = QFixed::fromFixed(qRound(glyphMetrics[i].advanceWidth * scale));
+        } else {
+            for (int i = 0; i < glyphs->numGlyphs; ++i)
+                glyphs->advances[i] = DESIGN_TO_LOGICAL(glyphMetrics[i].advanceWidth * stretch);
+        }
 QT_WARNING_PUSH
 QT_WARNING_DISABLE_DEPRECATED
         if (fontDef.styleStrategy & QFont::ForceIntegerMetrics) {
@@ -679,6 +731,16 @@ bool QWindowsFontEngineDirectWrite::supportsSubPixelPositions() const
     return true;
 }
 
+QFixed QWindowsFontEngineDirectWrite::subPixelPositionForX(QFixed x) const
+{
+    if (!m_adaptiveSmoothing)
+        return QFontEngine::subPixelPositionForX(x);
+    // Round the fractional origin to the nearest quarter pixel. The raster
+    // engine floors the integer part, so a carry becomes a 1px mask offset.
+    const int fraction = (x - x.floor()).value();
+    return QFixed::fromFixed(((fraction + 8) / 16) * 16);
+}
+
 QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                                              QFixed subPixelPosition,
                                              int margin,
@@ -715,7 +777,7 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
     transform.m22 = xform.m22();
 
     DWRITE_RENDERING_MODE renderMode =
-            hintingPreferenceToRenderingMode(QFont::HintingPreference(fontDef.hintingPreference));
+            hintingPreferenceToRenderingMode(renderingHint());
 
     IDWriteGlyphRunAnalysis *glyphAnalysis = NULL;
     HRESULT hr = m_fontEngineData->directWriteFactory->CreateGlyphRunAnalysis(
@@ -931,6 +993,107 @@ void QWindowsFontEngineDirectWrite::renderGlyphRun(QImage *destination,
     }
 }
 
+void QWindowsFontEngineDirectWrite::enableAdaptiveSmoothing()
+{
+QT_WARNING_PUSH
+QT_WARNING_DISABLE_DEPRECATED
+    if (fontDef.styleStrategy & QFont::ForceIntegerMetrics)
+        return;
+QT_WARNING_POP
+    m_adaptiveSmoothing = true;
+    m_subPixelPositionCount = 4;
+    QVariantMap features;
+    features.insert(QStringLiteral("rawTextCoverage"), true);
+    // Use design advances and legacy kerning only for unstretched faces.
+    // Repeat for resized clones, whose design-to-pixel scale is different.
+    if (m_unitsPerEm > 0 && fontDef.pixelSize > 0 && fontDef.pixelSize <= m_unitsPerEm
+            && (fontDef.stretch == QFont::AnyStretch || fontDef.stretch == QFont::Unstretched)) {
+        static const bool carryFractions = qgetenv("PIXPIN_QT_FONT_ADVANCES") != "rounded";
+        if (carryFractions)
+            features.insert(QStringLiteral("correctAdvanceRounding"), true);
+        loadKerningPairs(QFixed::fromReal(m_unitsPerEm / fontDef.pixelSize));
+    }
+
+    setUserData(features);
+    const int ppem = qRound(fontDef.pixelSize);
+    // The OpenType gasp ranges are face-specific. Regular and bold can
+    // switch to symmetric smoothing at different physical pixel sizes.
+    const QByteArray gasp = getSfntTable(MAKE_TAG('g', 'a', 's', 'p'));
+    bool symmetric = ppem > 20;
+    if (gasp.size() >= 4 && qFromBigEndian<quint16>(gasp.constData()) == 1) {
+        const int count = qFromBigEndian<quint16>(gasp.constData() + 2);
+        if (count <= (gasp.size() - 4) / 4) {
+            const char *range = gasp.constData() + 4;
+            for (int i = 0; i < count; ++i, range += 4) {
+                if (ppem <= qFromBigEndian<quint16>(range)) {
+                    constexpr quint16 symmetricSmoothing = 0x0008;
+                    symmetric = (qFromBigEndian<quint16>(range + 2) & symmetricSmoothing) != 0;
+                    break;
+                }
+            }
+        }
+    }
+    m_renderingHint = symmetric ? QFont::PreferNoHinting : QFont::PreferVerticalHinting;
+}
+
+// Resolve the optional raster extension once, keeping this plugin usable
+// with an unmodified QtGui. Other glyph consumers retain ordinary grayscale.
+enum class Ink { Default, Light, Dark, Raw };
+
+static Ink currentInk()
+{
+    using Query = bool (*)();
+#ifdef QT_DEBUG
+    static const HMODULE gui = GetModuleHandleW(L"Qt5Guid.dll");
+#else
+    static const HMODULE gui = GetModuleHandleW(L"Qt5Gui.dll");
+#endif
+    static const auto light = gui ? reinterpret_cast<Query>(GetProcAddress(gui, "qt_pixpin_fillingLightInkCache")) : nullptr;
+    static const auto dark = gui ? reinterpret_cast<Query>(GetProcAddress(gui, "qt_pixpin_fillingDarkInkCache")) : nullptr;
+    static const auto raw = gui ? reinterpret_cast<Query>(GetProcAddress(gui, "qt_pixpin_fillingRawInkCache")) : nullptr;
+    if (raw && raw())
+        return Ink::Raw;
+    if (light && light())
+        return Ink::Light;
+    return dark && dark() ? Ink::Dark : Ink::Default;
+}
+
+class InkCoverage
+{
+public:
+    explicit InkCoverage(Ink ink)
+    {
+        // Match the outer levels of WindowsTextCoverage. Encode each
+        // DirectWrite sample before combining the three channels.
+        for (int i = 0; i <= 255; ++i) {
+            const qreal a = i / 255.0;
+            const qreal coverage = ink == Ink::Light ? qPow(a, 1.0 / 2.2)
+                                                     : 1 - qPow(1 - a, 2.0 / 2.2);
+            encoded[i] = qRound(255 * coverage);
+        }
+        // At low coverage a single step in the cached mask spans many
+        // display levels. Round to the nearest displayed value instead of
+        // rounding in linear space. Allow one level for 8-bit compositing.
+        int coverage = 0;
+        for (int i = 0; i <= 255; ++i) {
+            const int target = ink == Ink::Light ? qMin(255, i + 1) : i;
+            while (coverage < 255 && encoded[coverage] + encoded[coverage + 1] <= 2 * target)
+                ++coverage;
+            linear[i] = uchar(coverage);
+        }
+    }
+
+    int gray(int r, int g, int b) const
+    {
+        // Rec. 709 luma weights rounded to 8-bit fixed point.
+        return linear[(54 * encoded[r] + 183 * encoded[g] + 19 * encoded[b] + 128) >> 8];
+    }
+
+private:
+    uchar encoded[256];
+    uchar linear[256];
+};
+
 QImage QWindowsFontEngineDirectWrite::alphaRGBMapForGlyph(glyph_t t,
                                                           QFixed subPixelPosition,
                                                           const QTransform &xform)
@@ -939,6 +1102,30 @@ QImage QWindowsFontEngineDirectWrite::alphaRGBMapForGlyph(glyph_t t,
                                 subPixelPosition,
                                 glyphMargin(QFontEngine::Format_A32),
                                 xform);
+
+    static const bool keepLcd = qgetenv("PIXPIN_QT_FONT_BOLD") == "lcd";
+    const bool bold = fontDef.weight >= QFont::DemiBold;
+    const bool grayscale = fontDef.styleStrategy & QFont::NoSubpixelAntialias;
+    if (m_adaptiveSmoothing && (grayscale || !bold || !keepLcd) && mask.format() == QImage::Format_RGB32) {
+        static const InkCoverage light(Ink::Light);
+        static const InkCoverage dark(Ink::Dark);
+        const Ink ink = currentInk();
+        if (ink == Ink::Raw)
+            return mask;
+        const InkCoverage *curve = ink == Ink::Light ? &light : ink == Ink::Dark ? &dark : nullptr;
+        // Preserve coverage before gamma correction, once per cached glyph.
+        for (int y = 0; y < mask.height(); ++y) {
+            QRgb *line = reinterpret_cast<QRgb *>(mask.scanLine(y));
+            for (int x = 0; x < mask.width(); ++x) {
+                const QRgb pixel = line[x];
+                const int r = qRed(pixel), g = qGreen(pixel), b = qBlue(pixel);
+                if (r == g && g == b)
+                    continue;
+                const int gray = curve ? curve->gray(r, g, b) : (r + g + b + 1) / 3;
+                line[x] = qRgb(gray, gray, gray);
+            }
+        }
+    }
 
     return mask.depth() == 32
            ? mask
@@ -953,6 +1140,9 @@ QFontEngine *QWindowsFontEngineDirectWrite::cloneWithSize(qreal pixelSize) const
 
     fontEngine->fontDef = fontDef;
     fontEngine->fontDef.pixelSize = pixelSize;
+    fontEngine->m_renderingHint = m_renderingHint;
+    if (m_adaptiveSmoothing)
+        fontEngine->enableAdaptiveSmoothing();
     if (!m_uniqueFamilyName.isEmpty()) {
         fontEngine->setUniqueFamilyName(m_uniqueFamilyName);
         QPlatformFontDatabase *pfdb = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
@@ -1026,7 +1216,7 @@ glyph_metrics_t QWindowsFontEngineDirectWrite::alphaMapBoundingBox(glyph_t glyph
     transform.m22 = matrix.m22();
 
     DWRITE_RENDERING_MODE renderMode =
-            hintingPreferenceToRenderingMode(QFont::HintingPreference(fontDef.hintingPreference));
+            hintingPreferenceToRenderingMode(renderingHint());
 
     IDWriteGlyphRunAnalysis *glyphAnalysis = NULL;
     HRESULT hr = m_fontEngineData->directWriteFactory->CreateGlyphRunAnalysis(

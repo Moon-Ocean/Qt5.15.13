@@ -48,6 +48,7 @@
 #include <QtGui/private/qhighdpiscaling_p.h>
 
 #include <QtCore/qmath.h>
+#include <QtCore/qscopeguard.h>
 #include <QtCore/QDebug>
 #include <QtCore/QFile>
 #include <QtCore/QtEndian>
@@ -128,6 +129,43 @@ static inline bool useDirectWrite(QFont::HintingPreference hintingPreference,
     return hintingPreference == QFont::PreferNoHinting
         || hintingPreference == QFont::PreferVerticalHinting
         || (QHighDpiScaling::isActive() && hintingPreference == QFont::PreferDefaultHinting);
+}
+
+// GDI may synthesize a semibold from a regular or light face even when the
+// family has a real bold face. Match before collecting advances and masks.
+static IDWriteFontFace *physicalWeight(IDWriteFactory *factory, IDWriteFontFace *face, int weight)
+{
+    if (!(face->GetSimulations() & DWRITE_FONT_SIMULATIONS_BOLD) || weight > QFont::Bold)
+        return nullptr;
+
+    IDWriteFontCollection *collection = nullptr;
+    IDWriteFont *current = nullptr;
+    IDWriteFontFamily *family = nullptr;
+    IDWriteFont *match = nullptr;
+    const auto cleanup = qScopeGuard([&] {
+        if (match)
+            match->Release();
+        if (family)
+            family->Release();
+        if (current)
+            current->Release();
+        if (collection)
+            collection->Release();
+    });
+    if (FAILED(factory->GetSystemFontCollection(&collection))
+            || FAILED(collection->GetFontFromFontFace(face, &current))
+            || FAILED(current->GetFontFamily(&family)))
+        return nullptr;
+
+    const auto target = weight == QFont::Bold ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_SEMI_BOLD;
+    if (FAILED(family->GetFirstMatchingFont(target, current->GetStretch(), current->GetStyle(), &match))
+            || match->GetWeight() < target || match->GetWeight() > DWRITE_FONT_WEIGHT_BOLD
+            || match->GetStretch() != current->GetStretch() || match->GetStyle() != current->GetStyle()
+            || (match->GetSimulations() & DWRITE_FONT_SIMULATIONS_BOLD))
+        return nullptr;
+
+    IDWriteFontFace *physical = nullptr;
+    return SUCCEEDED(match->CreateFontFace(&physical)) ? physical : nullptr;
 }
 #endif // !QT_NO_DIRECTWRITE
 
@@ -633,6 +671,12 @@ QWindowsFontEngineData::~QWindowsFontEngineData()
 
 qreal QWindowsFontDatabase::fontSmoothingGamma()
 {
+    // Opt-in experiment for Qt's A32 text blending. Keep the system setting by default.
+    bool ok = false;
+    const double gamma = qgetenv("PIXPIN_QT_FONT_GAMMA").toDouble(&ok);
+    if (ok && gamma >= 1.0 && gamma <= 2.2)
+        return qreal(gamma);
+
     int winSmooth;
     qreal result = 1;
     if (SystemParametersInfo(0x200C /* SPI_GETFONTSMOOTHINGCONTRAST */, 0, &winSmooth, 0))
@@ -1294,7 +1338,7 @@ QFontEngine * QWindowsFontDatabase::fontEngine(const QFontDef &fontDef, void *ha
     QFontEngine *fe = QWindowsFontDatabase::createEngine(fontDef, faceName,
                                                          defaultVerticalDPI(),
                                                          sharedFontData());
-    qCDebug(lcQpaFonts) << __FUNCTION__ << "FONTDEF" << fontDef << fe << handle;
+    qCDebug(lcQpaFonts) << __FUNCTION__ << "FONTDEF" << (fe ? fe->fontDef : fontDef) << fe << handle;
     return fe;
 }
 
@@ -1926,6 +1970,16 @@ QStringList QWindowsFontDatabase::fallbacksForFamily(const QString &family, QFon
     QStringList result;
     result.append(QWindowsFontDatabase::familyForStyleHint(styleHint));
     result.append(m_eudcFonts);
+    // CJK UI fonts often lack Arabic. Prefer a UI fallback with Arabic
+    // shaping before the locale-dependent fallback list.
+    if (script == QChar::Script_Arabic && (styleHint == QFont::AnyStyle || styleHint == QFont::SansSerif)
+            && qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical" && qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto") {
+        QFontDatabase db;
+        const auto scripts = db.writingSystems(family);
+        if ((scripts.contains(QFontDatabase::SimplifiedChinese) || scripts.contains(QFontDatabase::TraditionalChinese))
+                && !scripts.contains(QFontDatabase::Arabic) && db.hasFamily(QStringLiteral("Tahoma")))
+            result.append(QStringLiteral("Tahoma"));
+    }
     result.append(QWindowsFontDatabase::extraTryFontsForFamily(family));
     result.append(QPlatformFontDatabase::fallbacksForFamily(family, style, styleHint, script));
 
@@ -1978,8 +2032,23 @@ QFontEngine *QWindowsFontDatabase::createEngine(const QFontDef &request, const Q
         } else {
             HGDIOBJ oldFont = SelectObject(data->hdc, hfont);
 
-            const QFont::HintingPreference hintingPreference =
+            QFont::HintingPreference hintingPreference =
                 static_cast<QFont::HintingPreference>(request.hintingPreference);
+            bool adaptiveSmoothing = false;
+            if (hintingPreference == QFont::PreferDefaultHinting
+                    && !(request.styleStrategy & QFont::NoAntialias)
+                    && !(fontOptions() & DontUseDirectWriteFonts)) {
+                static const QByteArray mode = qgetenv("PIXPIN_QT_FONT_HINTING");
+                if (mode == "vertical") {
+                    hintingPreference = QFont::PreferVerticalHinting;
+                    static const bool adaptive = qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto";
+                    static const bool regularLcd = qgetenv("PIXPIN_QT_FONT_REGULAR") == "lcd";
+                    adaptiveSmoothing = adaptive && (!regularLcd || request.weight >= QFont::DemiBold
+                                                     || (request.styleStrategy & QFont::NoSubpixelAntialias));
+                } else if (mode == "symmetric") {
+                    hintingPreference = QFont::PreferNoHinting;
+                }
+            }
             bool useDw = useDirectWrite(hintingPreference, fam);
 
             IDWriteFontFace *directWriteFontFace = NULL;
@@ -1990,8 +2059,10 @@ QFontEngine *QWindowsFontDatabase::createEngine(const QFontDef &request, const Q
                 IDWriteFontFace2 *directWriteFontFace2 = nullptr;
                 if (SUCCEEDED(directWriteFontFace->QueryInterface(__uuidof(IDWriteFontFace2),
                                                                   reinterpret_cast<void **>(&directWriteFontFace2)))) {
-                    if (directWriteFontFace2->IsColorFont())
+                    if (directWriteFontFace2->IsColorFont()) {
+                        adaptiveSmoothing = false;
                         isColorFont = directWriteFontFace2->GetPaletteEntryCount() > 0;
+                    }
 
                     directWriteFontFace2->Release();
                 }
@@ -2001,19 +2072,32 @@ QFontEngine *QWindowsFontDatabase::createEngine(const QFontDef &request, const Q
                     << "pt" << "hintingPreference=" << hintingPreference << "color=" << isColorFont
                     << dpi << "dpi" << "useDirectWrite=" << useDw;
                 if (useDw) {
-                    QWindowsFontEngineDirectWrite *fedw = new QWindowsFontEngineDirectWrite(directWriteFontFace,
-                                                                                            request.pixelSize,
-                                                                                            data);
-
                     wchar_t n[64];
                     GetTextFace(data->hdc, 64, n);
 
                     QFontDef fontDef = request;
                     fontDef.family = QString::fromWCharArray(n);
 
+                    if (adaptiveSmoothing && request.weight >= QFont::DemiBold
+                            && !isColorFont && request.styleName.isEmpty()) {
+                        if (auto *physical = physicalWeight(data->directWriteFactory, directWriteFontFace, request.weight)) {
+                            directWriteFontFace->Release();
+                            directWriteFontFace = physical;
+                            LOGFONTW actual = {};
+                            if (SUCCEEDED(data->directWriteGdiInterop->ConvertFontFaceToLOGFONT(physical, &actual)))
+                                fontDef.family = QString::fromWCharArray(actual.lfFaceName);
+                        }
+                    }
+                    auto *fedw = new QWindowsFontEngineDirectWrite(directWriteFontFace, request.pixelSize, data);
                     if (isColorFont)
                         fedw->glyphFormat = QFontEngine::Format_ARGB;
                     fedw->initFontInfo(fontDef, dpi);
+                    // The original request must survive even when a colour
+                    // face is selected first and another script falls back.
+                    if (request.hintingPreference != hintingPreference)
+                        fedw->setRenderingHint(hintingPreference);
+                    if (adaptiveSmoothing && !isColorFont && !directWriteFontFace->IsSymbolFont())
+                        fedw->enableAdaptiveSmoothing();
                     fe = fedw;
                 }
                 directWriteFontFace->Release();

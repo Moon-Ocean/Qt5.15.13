@@ -119,7 +119,9 @@ public:
 
     enum ShaperFlag {
         DesignMetrics = 0x0002,
-        GlyphIndicesOnly = 0x0004
+        GlyphIndicesOnly = 0x0004,
+        // Add only the cumulative rounding error to already shaped advances.
+        CorrectAdvanceRounding = 0x0008
     };
     Q_DECLARE_FLAGS(ShaperFlags, ShaperFlag)
 

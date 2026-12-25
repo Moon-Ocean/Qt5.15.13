@@ -80,6 +80,8 @@ public:
     ~QWindowsFontEngineDirectWrite() override;
 
     void initFontInfo(const QFontDef &request, int dpi);
+    void enableAdaptiveSmoothing();
+    void setRenderingHint(QFont::HintingPreference hint) { m_renderingHint = hint; }
 
     QFixed lineThickness() const override;
     QFixed underlinePosition() const override;
@@ -108,6 +110,7 @@ public:
     FaceId faceId() const override;
 
     bool supportsSubPixelPositions() const override;
+    QFixed subPixelPositionForX(QFixed x) const override;
 
     QImage alphaMapForGlyph(glyph_t glyph, QFixed subPixelPosition) override;
     QImage alphaMapForGlyph(glyph_t glyph, QFixed subPixelPosition, const QTransform &t) override;
@@ -126,6 +129,11 @@ public:
     void setUniqueFamilyName(const QString &newName) { m_uniqueFamilyName = newName; }
 
 private:
+    QFont::HintingPreference renderingHint() const
+    {
+        return m_renderingHint == QFont::PreferDefaultHinting
+                ? QFont::HintingPreference(fontDef.hintingPreference) : m_renderingHint;
+    }
     QImage imageForGlyph(glyph_t t, QFixed subPixelPosition, int margin, const QTransform &xform, const QColor &color = QColor());
     void collectMetrics();
     void renderGlyphRun(QImage *destination, float r, float g, float b, float a, IDWriteGlyphRunAnalysis *glyphAnalysis, const QRect &boundingRect);
@@ -147,6 +155,8 @@ private:
     QFixed m_maxAdvanceWidth;
     FaceId m_faceId;
     QString m_uniqueFamilyName;
+    QFont::HintingPreference m_renderingHint = QFont::PreferDefaultHinting;
+    bool m_adaptiveSmoothing = false;
 };
 
 QT_END_NAMESPACE

@@ -206,6 +206,7 @@ public:
     }
 
     void resolve(uint mask, const QFontPrivate *other);
+    static void setPixelSize(QFont &font, qreal pixels);
 
     static void detachButKeepEngineData(QFont *font);
 

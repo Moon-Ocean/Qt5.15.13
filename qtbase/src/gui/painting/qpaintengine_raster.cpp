@@ -74,6 +74,7 @@
 
 #ifdef Q_OS_WIN
 #  include <qvarlengtharray.h>
+#  include <QtCore/qscopedvaluerollback.h>
 #  include <private/qfontengine_p.h>
 #  include <qt_windows.h>
 #ifdef Q_OS_WIN64
@@ -2844,6 +2845,78 @@ void QRasterPaintEngine::alphaPenBlt(const void* src, int bpl, int depth, int rx
         blend(current, spans, &s->penData);
 }
 
+#ifdef Q_OS_WIN
+// A32 caches normally ignore the pen. The raw cache is independent of
+// colour. Keep both legacy ink caches separate for older QPA plugins.
+static const char lightInkCache = 0;
+static const char darkInkCache = 1;
+static const char rawInkCache = 2;
+static thread_local const void *currentInkCache = nullptr;
+static thread_local QWindowsTextMask currentMask = QWindowsTextMask::Default;
+
+QWindowsTextMask qt_windowsTextMask()
+{
+    return currentMask;
+}
+
+extern "C" Q_GUI_EXPORT bool qt_pixpin_fillingRawInkCache()
+{
+    return currentInkCache == &rawInkCache;
+}
+
+static QWindowsTextMask windowsTextMask()
+{
+    const QByteArray mode = qgetenv("PIXPIN_QT_FONT_EDGES");
+    if (mode == "v8" || mode == "gray")
+        return QWindowsTextMask::Default;
+    if (mode == "neutral")
+        return QWindowsTextMask::Neutral;
+#if !defined(Q_OS_WINRT)
+    BOOL enabled = FALSE;
+    if (!SystemParametersInfo(SPI_GETFONTSMOOTHING, 0, &enabled, 0) || !enabled)
+        return QWindowsTextMask::Neutral;
+    if (mode == "rgb")
+        return QWindowsTextMask::Rgb;
+    if (mode == "bgr")
+        return QWindowsTextMask::Bgr;
+
+    // Qt's raster glyph cache has no target monitor. Use neutral edges
+    // when the desktop may contain non-horizontal stripes.
+    if (GetSystemMetrics(SM_REMOTESESSION))
+        return QWindowsTextMask::Neutral;
+    DISPLAY_DEVICEW device = {};
+    device.cb = sizeof(device);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &device, 0); ++i) {
+        if (!(device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP))
+            continue;
+        DEVMODEW settings = {};
+        settings.dmSize = sizeof(settings);
+        if (!EnumDisplaySettingsW(device.DeviceName, ENUM_CURRENT_SETTINGS, &settings)
+                || settings.dmDisplayOrientation != DMDO_DEFAULT)
+            return QWindowsTextMask::Neutral;
+    }
+    UINT order = 0;
+    if (SystemParametersInfo(SPI_GETFONTSMOOTHINGORIENTATION, 0, &order, 0)) {
+        if (order == FE_FONTSMOOTHINGORIENTATIONRGB)
+            return QWindowsTextMask::Rgb;
+        if (order == FE_FONTSMOOTHINGORIENTATIONBGR)
+            return QWindowsTextMask::Bgr;
+    }
+#endif
+    return QWindowsTextMask::Neutral;
+}
+
+extern "C" Q_GUI_EXPORT bool qt_pixpin_fillingLightInkCache()
+{
+    return currentInkCache == &lightInkCache;
+}
+
+extern "C" Q_GUI_EXPORT bool qt_pixpin_fillingDarkInkCache()
+{
+    return currentInkCache == &darkInkCache;
+}
+#endif
+
 /*!
     \internal
 */
@@ -2898,16 +2971,49 @@ bool QRasterPaintEngine::drawCachedGlyphs(int numGlyphs, const glyph_t *glyphs,
     } else {
         QFontEngine::GlyphFormat glyphFormat = fontEngine->glyphFormat != QFontEngine::Format_None ? fontEngine->glyphFormat : d->glyphCacheFormat;
 
+        const void *cacheContext = nullptr;
+#ifdef Q_OS_WIN
+        QWindowsTextMask mask = QWindowsTextMask::Default;
+        static const bool adaptiveText = qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical"
+                && qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto"
+                && qgetenv("PIXPIN_QT_FONT_EDGES") != "gray";
+        if (adaptiveText && glyphFormat == QFontEngine::Format_A32
+                && fontEngine->type() == QFontEngine::DirectWrite && s->flags.fast_text
+                && s->penData.solidColor.isOpaque() && fontEngine->expectsGammaCorrectedBlending()
+                && (d->rasterBuffer->format == QImage::Format_RGB32
+                    || d->rasterBuffer->format == QImage::Format_ARGB32_Premultiplied)) {
+            const QRgb pen = s->penData.solidColor.toArgb32();
+            static const QWindowsTextMask preferred = windowsTextMask();
+            if (preferred != QWindowsTextMask::Default && s->penData.alphaRGBBlit
+                    && fontEngine->userData().toMap().value(QStringLiteral("rawTextCoverage")).toBool()) {
+                cacheContext = &rawInkCache;
+                mask = (fontEngine->fontDef.styleStrategy & QFont::NoSubpixelAntialias)
+                        || s->matrix.type() > QTransform::TxTranslate
+                        ? QWindowsTextMask::Neutral : preferred;
+            } else if (qMin(qMin(qRed(pen), qGreen(pen)), qBlue(pen)) >= 224)
+                cacheContext = &lightInkCache;
+            else if (qGray(pen) < 32 && qMax(qMax(qRed(pen), qGreen(pen)), qBlue(pen)) <= 48)
+                cacheContext = &darkInkCache;
+        }
+#endif
         QImageTextureGlyphCache *cache =
-            static_cast<QImageTextureGlyphCache *>(fontEngine->glyphCache(nullptr, glyphFormat, s->matrix, QColor(s->penData.solidColor)));
+            static_cast<QImageTextureGlyphCache *>(fontEngine->glyphCache(cacheContext, glyphFormat, s->matrix, QColor(s->penData.solidColor)));
         if (!cache) {
             cache = new QImageTextureGlyphCache(glyphFormat, s->matrix, QColor(s->penData.solidColor));
-            fontEngine->setGlyphCache(nullptr, cache);
+            fontEngine->setGlyphCache(cacheContext, cache);
         }
 
         cache->populate(fontEngine, numGlyphs, glyphs, positions);
-        cache->fillInPendingGlyphs();
+        {
+#ifdef Q_OS_WIN
+            QScopedValueRollback<const void *> scope(currentInkCache, cacheContext);
+#endif
+            cache->fillInPendingGlyphs();
+        }
 
+#ifdef Q_OS_WIN
+        QScopedValueRollback<QWindowsTextMask> maskScope(currentMask, mask);
+#endif
         const QImage &image = cache->image();
         qsizetype bpl = image.bytesPerLine();
 

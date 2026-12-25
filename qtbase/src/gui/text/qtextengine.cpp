@@ -1623,8 +1623,35 @@ void QTextEngine::shapeText(int item) const
 QT_BEGIN_INCLUDE_NAMESPACE
 
 #include "qharfbuzzng_p.h"
+#if defined(Q_OS_WIN) && HB_VERSION_MAJOR == 1 && HB_VERSION_MINOR == 7
+#include <harfbuzz/hb-ot.h>
+#endif
 
 QT_END_INCLUDE_NAMESPACE
+
+#if defined(Q_OS_WIN) && HB_VERSION_MAJOR == 1 && HB_VERSION_MINOR == 7
+// HarfBuzz 1.7 skips its legacy kern fallback even when GPOS contains
+// only mark positioning. Let HarfBuzz handle fonts without GPOS and
+// those with a real GPOS kern feature, so a pair is never applied twice.
+static bool needsLegacyKerning(hb_face_t *face)
+{
+    if (!hb_ot_layout_has_positioning(face))
+        return false;
+    unsigned offset = 0;
+    for (;;) {
+        hb_tag_t tags[16];
+        unsigned count = 16;
+        const unsigned total = hb_ot_layout_table_get_feature_tags(face, HB_OT_TAG_GPOS, offset, &count, tags);
+        for (unsigned i = 0; i < count; ++i) {
+            if (tags[i] == HB_TAG('k','e','r','n'))
+                return false;
+        }
+        offset += count;
+        if (!count || offset >= total)
+            return true;
+    }
+}
+#endif
 
 int QTextEngine::shapeTextWithHarfbuzzNG(const QScriptItem &si,
                                          const ushort *string,
@@ -1788,6 +1815,23 @@ int QTextEngine::shapeTextWithHarfbuzzNG(const QScriptItem &si,
         }
 #endif
 
+#if defined(Q_OS_WIN) && HB_VERSION_MAJOR == 1 && HB_VERSION_MINOR == 7
+        if (kerningEnabled && num_glyphs > 1 && script == QChar::Script_Latin
+                && props.direction == HB_DIRECTION_LTR && actualFontEngine->type() == QFontEngine::DirectWrite
+                && !actualFontEngine->kerning_pairs.isEmpty()
+                && needsLegacyKerning(hb_qt_face_get_for_engine(actualFontEngine))) {
+            actualFontEngine->doKerning(&g, QFontEngine::DesignMetrics);
+        }
+#endif
+
+#ifdef Q_OS_WIN
+        // Only the matching DirectWrite plugin understands the additive flag.
+        // Older plugins would replace all advances, including kerning.
+        if (num_glyphs > 1 && (script == QChar::Script_Latin || script == QChar::Script_Han) && !hasLetterSpacing
+                && props.direction == HB_DIRECTION_LTR && actualFontEngine->type() == QFontEngine::DirectWrite
+                && actualFontEngine->userData().toMap().value(QStringLiteral("correctAdvanceRounding")).toBool())
+            actualFontEngine->recalcAdvances(&g, QFontEngine::CorrectAdvanceRounding);
+#endif
         if (Q_UNLIKELY(engineIdx != 0)) {
             for (quint32 i = 0; i < num_glyphs; ++i)
                 g.glyphs[i] |= (engineIdx << 24);

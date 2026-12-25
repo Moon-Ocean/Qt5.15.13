@@ -6265,6 +6265,78 @@ static void qt_alphargbblit_generic(QRasterBuffer *rasterBuffer,
 }
 #endif
 
+#if defined(Q_OS_WIN)
+// Correct LCD coverage before compositing into an 8-bit Windows surface.
+// Preserve independent channel samples until the background is known.
+class WindowsTextCoverage
+{
+public:
+    WindowsTextCoverage()
+    {
+        constexpr qreal gamma = 2.2;
+        for (int level = 0; level < Levels; ++level) {
+            // Expand the 3-bit ink level to sRGB. The reference LCD
+            // mask quantizes corrected coverages to 5:6:5 before blending.
+            const qreal foreground = ((level << 5) | (level << 2) | (level >> 1)) / 255.0;
+            const qreal background = 1 - foreground;
+            const qreal linearPaper = toLinear(background);
+            const qreal linearInk = toLinear(foreground);
+            for (int i = 0; i < 256; ++i) {
+                const qreal alpha = i / 255.0;
+                const qreal weight = alpha + alpha * (1 - alpha) * linearPaper;
+                const qreal mixed = fromLinear(linearPaper + weight * (linearInk - linearPaper));
+                const int value = qBound(0, qRound(255 * (mixed - background)
+                                                  / (foreground - background)), 255);
+                redBlue[level][i] = uchar(((value >> 3) * 255 + 15) / 31);
+                green[level][i] = uchar(((value >> 2) * 255 + 31) / 63);
+            }
+            // Keep the legacy transfer for clients without raw masks.
+            // Opposite brightness estimates the background without reading back
+            // the target or tying the cached glyph to a particular theme.
+            const qreal ink = qreal(level) / (Levels - 1);
+            const qreal paper = 1.0 - ink;
+            const qreal lightInk = qPow(ink, gamma);
+            const qreal lightPaper = qPow(paper, gamma);
+            for (int i = 1; i < 255; ++i) {
+                const qreal alpha = qreal(i) / 255;
+                const qreal weight = alpha + alpha * (1.0 - alpha) * lightPaper;
+                const qreal mixed = lightPaper + weight * (lightInk - lightPaper);
+                const qreal coverage = (qPow(mixed, 1.0 / gamma) - paper) / (ink - paper);
+                values[level][i] = uchar(qBound(0, qRound(255 * coverage), 255));
+            }
+            values[level][0] = 0;
+            values[level][255] = 255;
+        }
+    }
+
+    const uchar *forInk(QRgb ink) const
+    {
+        return values[qGray(ink) * Levels / 256];
+    }
+
+    const uchar *forChannel(int channel, bool isGreen = false) const
+    {
+        return (isGreen ? green : redBlue)[channel * Levels / 256];
+    }
+
+private:
+    static qreal toLinear(qreal c)
+    {
+        return c <= 0.04045 ? c / 12.92 : qPow((c + 0.055) / 1.055, 2.4);
+    }
+    static qreal fromLinear(qreal c)
+    {
+        return c <= 0.0031308 ? 12.92 * c : 1.055 * qPow(c, 1 / 2.4) - 0.055;
+    }
+
+    // An even number of levels avoids a singularity at 50% gray.
+    static constexpr int Levels = 8;
+    uchar values[Levels][256];
+    uchar redBlue[Levels][256];
+    uchar green[Levels][256];
+};
+#endif
+
 static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,
                                    int x, int y, const QRgba64 &color,
                                    const uint *src, int mapWidth, int mapHeight, int srcStride,
@@ -6284,14 +6356,63 @@ static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,
     if (colorProfile && color.isOpaque())
         srcColor = colorProfile->toLinear(srcColor);
 
+#if defined(Q_OS_WIN)
+    static const bool adaptive = qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto";
+    const auto mask = qt_windowsTextMask();
+    const uchar *red = nullptr, *green = nullptr, *blue = nullptr;
+    const uchar *curve = nullptr;
+    if (adaptive && useGammaCorrection && color.isOpaque()) {
+        static const WindowsTextCoverage curves;
+        curve = curves.forInk(c);
+        red = curves.forChannel(qRed(c));
+        green = curves.forChannel(qGreen(c), true);
+        blue = curves.forChannel(qBlue(c));
+    }
+#endif
+    const auto blendText = [=](quint32 *pixel, uint coverage) {
+#if defined(Q_OS_WIN)
+        if (curve && qAlpha(*pixel) == 255) {
+            if (!(coverage & 0xffffff))
+                return;
+            if ((coverage & 0xffffff) == 0xffffff) {
+                *pixel = c;
+                return;
+            }
+            if (mask != QWindowsTextMask::Default) {
+                const int r = red[mask == QWindowsTextMask::Bgr ? qBlue(coverage) : qRed(coverage)];
+                const int g = green[qGreen(coverage)];
+                const int b = blue[mask == QWindowsTextMask::Bgr ? qRed(coverage) : qBlue(coverage)];
+                if (mask == QWindowsTextMask::Neutral) {
+                    // Preserve contrast on coloured surfaces without RGB
+                    // fringes. A channel with no contrast contributes nothing.
+                    const int dr = 54 * qAbs(qRed(c) - qRed(*pixel));
+                    const int dg = 183 * qAbs(qGreen(c) - qGreen(*pixel));
+                    const int db = 19 * qAbs(qBlue(c) - qBlue(*pixel));
+                    const int sum = dr + dg + db;
+                    if (!sum)
+                        return;
+                    const int gray = (dr * r + dg * g + db * b + sum / 2) / sum;
+                    *pixel = rgbBlend(*pixel, c, qRgb(gray, gray, gray));
+                } else {
+                    *pixel = rgbBlend(*pixel, c, qRgb(r, g, b));
+                }
+                return;
+            }
+            const QRgb adjusted = qRgb(curve[qRed(coverage)], curve[qGreen(coverage)],
+                                       curve[qBlue(coverage)]);
+            *pixel = rgbBlend(*pixel, c, adjusted);
+            return;
+        }
+#endif
+        alphargbblend_argb32(pixel, coverage, srcColor, c, colorProfile);
+    };
+
     if (!clip) {
         quint32 *dst = reinterpret_cast<quint32*>(rasterBuffer->scanLine(y)) + x;
         const int destStride = rasterBuffer->stride<quint32>();
         while (mapHeight--) {
-            for (int i = 0; i < mapWidth; ++i) {
-                const uint coverage = src[i];
-                alphargbblend_argb32(dst + i, coverage, srcColor, c, colorProfile);
-            }
+            for (int i = 0; i < mapWidth; ++i)
+                blendText(dst + i, src[i]);
 
             dst += destStride;
             src += srcStride;
@@ -6314,10 +6435,8 @@ static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,
                 int start = qMax<int>(x, clip.x);
                 int end = qMin<int>(x + mapWidth, clip.x + clip.len);
 
-                for (int xp=start; xp<end; ++xp) {
-                    const uint coverage = src[xp - x];
-                    alphargbblend_argb32(dst + xp, coverage, srcColor, c, colorProfile);
-                }
+                for (int xp=start; xp<end; ++xp)
+                    blendText(dst + xp, src[xp - x]);
             } // for (i -> line.count)
             src += srcStride;
         } // for (yp -> bottom)

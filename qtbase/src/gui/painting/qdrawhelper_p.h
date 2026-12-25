@@ -88,6 +88,11 @@ static const uint RMASK = 0x00ff0000;
 static const uint GMASK = 0x0000ff00;
 static const uint BMASK = 0x000000ff;
 
+#ifdef Q_OS_WIN
+enum class QWindowsTextMask { Default, Neutral, Rgb, Bgr };
+QWindowsTextMask qt_windowsTextMask();
+#endif
+
 /*******************************************************************************
  * QSpan
  *

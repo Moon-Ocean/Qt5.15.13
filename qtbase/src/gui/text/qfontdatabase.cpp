@@ -941,7 +941,9 @@ QFontEngine *loadSingleEngine(int script,
 
     Q_ASSERT(size);
     QPlatformFontDatabase *pfdb = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
-    int pixelSize = size->pixelSize;
+    // Choose bitmap strikes at integral sizes, but retain the requested
+    // size for scalable faces and their font cache keys.
+    qreal pixelSize = size->pixelSize;
     if (!pixelSize || (style->smoothScalable && pixelSize == SMOOTH_SCALABLE)
         || pfdb->fontsAlwaysScalable()) {
         pixelSize = request.pixelSize;
@@ -1303,13 +1305,13 @@ static int match(int script,
         // to find a matching font here.
         unsigned int newscore =
             bestFoundry(script, score, request.styleStrategy,
-                        test.family, foundry_name, styleKey, request.pixelSize, pitch,
+                        test.family, foundry_name, styleKey, qRound(request.pixelSize), pitch,
                         &test, request.styleName);
         if (test.foundry == nullptr && !foundry_name.isEmpty()) {
             // the specific foundry was not found, so look for
             // any foundry matching our requirements
             newscore = bestFoundry(script, score, request.styleStrategy, test.family,
-                                   QString(), styleKey, request.pixelSize,
+                                   QString(), styleKey, qRound(request.pixelSize),
                                    pitch, &test, request.styleName);
         }
 
