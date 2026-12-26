@@ -59,10 +59,9 @@
 #include <qdebug.h>
 
 #include "qfontengine_p.h"
+#include "qtextdocumentlayout_p.h"
 #include <private/qpainter_p.h>
-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 #include <private/qpaintengine_raster_p.h>
-#endif
 #ifdef Q_OS_WIN
 #include <QtCore/qscopedvaluerollback.h>
 #include <cmath>
@@ -2644,6 +2643,8 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
         }
 
         if (si.analysis.flags >= QScriptAnalysis::TabOrObject) {
+            if (selection && selection->format.hasProperty(TextOutlinePass))
+                continue;
 
             if (eng->hasFormats()) {
                 p->save();
@@ -2725,24 +2726,30 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
                 gf.fontEngine->addOutlineToPath(pos.x(), pos.y(), gf.glyphs, dumpToPath, gf.flags);
         }
         if (format.penProperty(QTextFormat::TextOutline).style() != Qt::NoPen) {
-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 #ifdef Q_OS_WIN
-            static const bool adaptive = qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical"
+            static const bool directWrite = qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical"
                     && qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto";
-#else
-            // CoreText uses grayscale outlines independently of DirectWrite settings.
+            auto *face = gf.fontEngine;
+            if (face->type() == QFontEngine::Multi)
+                face = static_cast<QFontEngineMulti *>(face)->engine(0);
+            const bool freeType = face->type() == QFontEngine::Freetype;
+            const bool adaptive = freeType ? selection && selection->format.hasProperty(TextOutlinePass)
+                                           : directWrite;
+#elif defined(Q_OS_MACOS)
             constexpr bool adaptive = true;
+#else
+            // Only opt-in document outlines use the FreeType mask cache.
+            const bool adaptive = selection && selection->format.hasProperty(TextOutlinePass);
 #endif
             const QPen outlinePen = format.textOutline();
             const bool adaptiveOutline = adaptive && p->pen().style() == Qt::NoPen
                     && outlinePen.brush().style() == Qt::SolidPattern && outlinePen.color().alpha() == 255
                     && p->compositionMode() == QPainter::CompositionMode_SourceOver
                     && p->paintEngine() && p->paintEngine()->type() == QPaintEngine::Raster;
-#endif
 #ifdef Q_OS_WIN
             QVarLengthArray<QFixedPoint> offsets;
             const QTransform device = p->deviceTransform();
-            if (adaptiveOutline && device.type() <= QTransform::TxScale && device.m11() > 0
+            if (adaptiveOutline && !freeType && device.type() <= QTransform::TxScale && device.m11() > 0
                     && !qFuzzyIsNull(device.m11())
                     && !(gf.flags & QTextItem::RightToLeft)) {
                 // DirectWrite caches glyphs at quarter-pixel x positions. Snap the
@@ -2769,7 +2776,6 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
                 p->setBrush(p->pen().brush());
 
             p->setPen(format.textOutline());
-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
             // Match the text mask transfer only for the separate outline pass.
             // Filled paths, translucent pens and other painter operations keep normal coverage.
             if (adaptiveOutline) {
@@ -2780,9 +2786,7 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
 #endif
                 if (!engine->drawTextOutline(pos, gf, f.styleStrategy() & QFont::NoSubpixelAntialias))
                     p->drawPath(qt_textItemOutline(pos, gf));
-            } else
-#endif
-            {
+            } else {
                 p->drawPath(qt_textItemOutline(pos, gf));
             }
             p->restore();

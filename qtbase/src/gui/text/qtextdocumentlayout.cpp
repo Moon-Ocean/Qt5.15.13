@@ -50,6 +50,7 @@
 #include "qcssparser_p.h"
 
 #include <qpainter.h>
+#include <qpaintengine.h>
 #include <qmath.h>
 #include <qrect.h>
 #include <qpalette.h>
@@ -512,6 +513,23 @@ class QTextDocumentLayoutPrivate : public QAbstractTextDocumentLayoutPrivate
 public:
     QTextDocumentLayoutPrivate();
 
+    int cacheLimit = 0;
+    bool cacheEnabled = false;
+    void updateLayoutCache();
+
+    QPen outlinePen = Qt::NoPen;
+    QTextCharFormat outlineFormat;
+    qreal outlineMargin = 0;
+    struct VisibleBlock {
+        QTextBlock block;
+        const QTextLayout *layout;
+        QRectF bounds;
+        bool afterTable;
+    };
+    using VisibleBlocks = QVarLengthArray<VisibleBlock, 32>;
+    void drawOutlines(QPainter *painter, const QPointF &offset, const QRectF &clip,
+                      const VisibleBlocks &blocks) const;
+
     QTextOption::WrapMode wordWrapMode;
 #ifdef LAYOUT_DEBUG
     mutable QString debug_indent;
@@ -535,6 +553,16 @@ public:
     qreal idealWidth;
     bool contentHasAlignment;
 
+    qreal outlinePadding(const QPainter *painter) const
+    {
+        if (!outlineMargin || painter->paintEngine()->type() != QPaintEngine::Raster)
+            return outlineMargin;
+        const auto device = painter->deviceTransform();
+        if (device.type() > QTransform::TxScale || qFuzzyIsNull(device.m22()))
+            return outlineMargin;
+        return outlineMargin + qreal(0.5) / qAbs(device.m22());
+    }
+
     QFixed blockIndent(const QTextBlockFormat &blockFormat) const;
 
     void drawFrame(const QPointF &offset, QPainter *painter, const QAbstractTextDocumentLayout::PaintContext &context,
@@ -542,7 +570,7 @@ public:
     void drawFlow(const QPointF &offset, QPainter *painter, const QAbstractTextDocumentLayout::PaintContext &context,
                   QTextFrame::Iterator it, const QList<QTextFrame *> &floats, QTextBlock *cursorBlockNeedingRepaint) const;
     void drawBlock(const QPointF &offset, QPainter *painter, const QAbstractTextDocumentLayout::PaintContext &context,
-                   const QTextBlock &bl, bool inRootFrame) const;
+                   const VisibleBlock &entry, bool inRootFrame, const QPen &textPen) const;
     void drawListItem(const QPointF &offset, QPainter *painter, const QAbstractTextDocumentLayout::PaintContext &context,
                       const QTextBlock &bl, const QTextCharFormat *selectionFormat) const;
     void drawTableCellBorder(const QRectF &cellRect, QPainter *painter, QTextTable *table, QTextTableData *td, const QTextTableCell &cell) const;
@@ -1088,9 +1116,10 @@ void QTextDocumentLayoutPrivate::drawFrame(const QPointF &offset, QPainter *pain
     // we later also round table cell heights and widths
     const QPointF off = QPointF(QPointF(offset + fd->position.toPointF()).toPoint());
 
+    const qreal pad = outlinePadding(painter);
     if (context.clip.isValid()
-        && (off.y() > context.clip.bottom() || off.y() + fd->size.height.toReal() < context.clip.top()
-            || off.x() > context.clip.right() || off.x() + fd->size.width.toReal() < context.clip.left()))
+        && (off.y() > context.clip.bottom() + pad || off.y() + fd->size.height.toReal() < context.clip.top() - pad
+            || (!pad && (off.x() > context.clip.right() || off.x() + fd->size.width.toReal() < context.clip.left()))))
         return;
 
      qCDebug(lcDraw) << "drawFrame" << frame->firstPosition() << "--" << frame->lastPosition() << "at" << offset;
@@ -1208,7 +1237,7 @@ void QTextDocumentLayoutPrivate::drawFrame(const QPointF &offset, QPainter *pain
         QTextFrame::Iterator it = frame->begin();
 
         if (frame == docPrivate->rootFrame())
-            it = frameIteratorForYPosition(QFixed::fromReal(context.clip.top()));
+            it = frameIteratorForYPosition(QFixed::fromReal(context.clip.top() - pad));
 
         QList<QTextFrame *> floats;
         const int numFloats = fd->floats.count();
@@ -1942,19 +1971,87 @@ void QTextDocumentLayoutPrivate::drawTableCell(const QRectF &cellRect, QPainter 
         painter->setBrushOrigin(brushOrigin);
 }
 
+// Use the same logical line positions as the normal text pass. Rounding the
+// origin itself would quantize it a second time when converted to QFixed.
+void QTextDocumentLayoutPrivate::drawOutlines(QPainter *painter, const QPointF &offset,
+                                               const QRectF &clip, const VisibleBlocks &blocks) const
+{
+    const auto device = painter->deviceTransform();
+    const bool align = painter->paintEngine()->type() == QPaintEngine::Raster
+            && device.type() <= QTransform::TxScale && !qFuzzyIsNull(device.m22());
+    painter->save();
+    painter->setPen(Qt::NoPen);
+    if (clip.isValid()) {
+        QRectF rect = clip;
+        if (align && !qFuzzyIsNull(device.m11())) {
+            // Do not blend the shared edge of inverse-mapped tiles twice.
+            const qreal dx = qMin(rect.width() / 4, qreal(1e-7) / qAbs(device.m11()));
+            const qreal dy = qMin(rect.height() / 4, qreal(1e-7) / qAbs(device.m22()));
+            rect.adjust(dx, dy, -dx, -dy);
+        }
+        painter->setClipRect(rect, Qt::IntersectClip);
+    }
+    const qreal margin = outlinePadding(painter);
+    QTextLayout::FormatRange range;
+    range.format = outlineFormat;
+    for (const auto &entry : blocks) {
+        const auto *layout = entry.layout;
+        const QPointF origin = offset + layout->position();
+        for (int i = 0; i < layout->lineCount(); ++i) {
+            const QTextLine line = layout->lineAt(i);
+            const qreal top = origin.y() + line.y();
+            if (clip.isValid() && (top > clip.bottom() + margin || top + line.height() < clip.top() - margin))
+                continue;
+            range.start = line.textStart();
+            range.length = line.textLength();
+            painter->save();
+            if (align) {
+                const qreal y = (top + line.ascent()) * device.m22() + device.dy();
+                painter->translate(0, (qRound(y) - y) / device.m22());
+            }
+            line.draw(painter, origin, &range);
+            painter->restore();
+        }
+    }
+    painter->restore();
+}
+
 void QTextDocumentLayoutPrivate::drawFlow(const QPointF &offset, QPainter *painter, const QAbstractTextDocumentLayout::PaintContext &context,
                                           QTextFrame::Iterator it, const QList<QTextFrame *> &floats, QTextBlock *cursorBlockNeedingRepaint) const
 {
     Q_Q(const QTextDocumentLayout);
     const bool inRootFrame = (!it.atEnd() && it.parentFrame() && it.parentFrame()->parentFrame() == nullptr);
 
+    const qreal margin = outlinePadding(painter);
     QVector<QCheckPoint>::ConstIterator lastVisibleCheckPoint = checkPoints.end();
     if (inRootFrame && context.clip.isValid()) {
-        lastVisibleCheckPoint = std::lower_bound(checkPoints.begin(), checkPoints.end(), QFixed::fromReal(context.clip.bottom()));
+        lastVisibleCheckPoint = std::lower_bound(checkPoints.begin(), checkPoints.end(), QFixed::fromReal(context.clip.bottom() + margin));
     }
 
     QTextBlock previousBlock;
     QTextFrame *previousFrame = nullptr;
+    const QColor textColor = context.palette.color(QPalette::Text);
+    const QPen textPen(textColor.isValid() ? textColor : QColor(Qt::black));
+    // Only outlined flows defer their text. Reuse the visible blocks and
+    // geometry, keeping all strokes behind the text, selection and caret.
+    VisibleBlocks visible;
+    const auto paintBlock = [&](const VisibleBlock &entry) {
+        if (entry.afterTable) {
+            auto pc = context;
+            pc.selections.clear();
+            drawBlock(offset, painter, pc, entry, inRootFrame, textPen);
+        } else {
+            drawBlock(offset, painter, context, entry, inRootFrame, textPen);
+        }
+    };
+    const auto flush = [&] {
+        if (visible.isEmpty())
+            return;
+        drawOutlines(painter, offset, context.clip, visible);
+        for (const auto &entry : qAsConst(visible))
+            paintBlock(entry);
+        visible.clear();
+    };
 
     for (; !it.atEnd(); ++it) {
         QTextFrame *c = it.currentFrame();
@@ -1979,14 +2076,25 @@ void QTextDocumentLayoutPrivate::drawFlow(const QPointF &offset, QPainter *paint
                 break;
         }
 
-        if (c)
+        if (c) {
+            flush();
             drawFrame(offset, painter, context, c);
-        else if (previousFrame && isEmptyBlockAfterTable(block, previousFrame)) {
-            QAbstractTextDocumentLayout::PaintContext pc = context;
-            pc.selections.clear();
-            drawBlock(offset, painter, pc, block, inRootFrame);
-        } else {
-            drawBlock(offset, painter, context, block, inRootFrame);
+        } else if (block.isVisible()) {
+            const auto *layout = block.layout();
+            const QRectF bounds = layout->boundingRect().translated(offset + layout->position());
+            const bool bodyVisible = !context.clip.isValid()
+                    || (bounds.bottom() >= context.clip.top() && bounds.top() <= context.clip.bottom());
+            if (bodyVisible || outlineMargin) {
+                const VisibleBlock entry{block, layout, bounds,
+                        previousFrame && isEmptyBlockAfterTable(block, previousFrame)};
+                if (outlineMargin) {
+                    if (bodyVisible || (bounds.bottom() >= context.clip.top() - margin
+                            && bounds.top() <= context.clip.bottom() + margin))
+                        visible.append(entry);
+                } else {
+                    paintBlock(entry);
+                }
+            }
         }
 
         // when entering a table and the previous block is empty
@@ -2004,6 +2112,7 @@ void QTextDocumentLayoutPrivate::drawFlow(const QPointF &offset, QPainter *paint
         previousBlock = block;
         previousFrame = c;
     }
+    flush();
 
     for (int i = 0; i < floats.count(); ++i) {
         QTextFrame *frame = floats.at(i);
@@ -2023,12 +2132,13 @@ void QTextDocumentLayoutPrivate::drawFlow(const QPointF &offset, QPainter *paint
 
 void QTextDocumentLayoutPrivate::drawBlock(const QPointF &offset, QPainter *painter,
                                            const QAbstractTextDocumentLayout::PaintContext &context,
-                                           const QTextBlock &bl, bool inRootFrame) const
+                                           const VisibleBlock &entry, bool inRootFrame, const QPen &textPen) const
 {
-    const QTextLayout *tl = bl.layout();
-    QRectF r = tl->boundingRect();
-    r.translate(offset + tl->position());
-    if (!bl.isVisible() || (context.clip.isValid() && (r.bottom() < context.clip.y() || r.top() > context.clip.bottom())))
+    const QTextBlock &bl = entry.block;
+    const auto *tl = entry.layout;
+    const QRectF &r = entry.bounds;
+    if (outlineMargin && context.clip.isValid()
+            && (r.bottom() < context.clip.top() || r.top() > context.clip.bottom()))
         return;
     qCDebug(lcDraw) << "drawBlock" << bl.position() << "at" << offset << "br" << tl->boundingRect();
 
@@ -2081,21 +2191,21 @@ void QTextDocumentLayoutPrivate::drawBlock(const QPointF &offset, QPainter *pain
             selFormat = &range.format;
     }
 
-    QTextObject *object = document->objectForFormat(bl.blockFormat());
+    QTextObject *object = document->objectForFormat(blockFormat);
     if (object && object->format().toListFormat().style() != QTextListFormat::ListStyleUndefined)
         drawListItem(offset, painter, context, bl, selFormat);
 
     QPen oldPen = painter->pen();
-    painter->setPen(context.palette.color(QPalette::Text));
+    painter->setPen(textPen);
 
     tl->draw(painter, offset, selections, context.clip.isValid() ? (context.clip & clipRect) : clipRect);
 
     // if the block is empty and it precedes a table, do not draw the cursor.
     // the cursor is drawn later after the table has been drawn so no need
     // to draw it here.
-    if (!isEmptyBlockBeforeTable(frameIteratorForTextPosition(blpos))
-        && ((context.cursorPosition >= blpos && context.cursorPosition < blpos + bllen)
-            || (context.cursorPosition < -1 && !tl->preeditAreaText().isEmpty()))) {
+    const bool hasCursor = (context.cursorPosition >= blpos && context.cursorPosition < blpos + bllen)
+            || (context.cursorPosition < -1 && !tl->preeditAreaText().isEmpty());
+    if (hasCursor && (bllen != 1 || !isEmptyBlockBeforeTable(frameIteratorForTextPosition(blpos)))) {
         int cpos = context.cursorPosition;
         if (cpos < -1)
             cpos = tl->preeditAreaPosition() - (cpos + 2);
@@ -3445,6 +3555,8 @@ void QTextDocumentLayoutPrivate::layoutBlock(const QTextBlock &bl, int blockPosi
         return;
 
     QTextLayout *tl = bl.layout();
+    if (cacheEnabled)
+        tl->setCacheEnabled(true);
     const int blockLength = bl.length();
 
     qCDebug(lcLayout) << "layoutBlock from=" << layoutFrom << "to=" << layoutTo
@@ -3720,6 +3832,59 @@ QTextDocumentLayout::QTextDocumentLayout(QTextDocument *doc)
 }
 
 
+// Cache only existing layouts when crossing the limit. Never materialize
+// the rest of a lazily laid out document just to disable caching.
+void QTextDocumentLayoutPrivate::updateLayoutCache()
+{
+    const bool enable = cacheLimit > 0 && docPrivate->length() <= cacheLimit;
+    if (cacheEnabled == enable)
+        return;
+    cacheEnabled = enable;
+    const auto &blocks = docPrivate->blockMap();
+    for (auto it = blocks.begin(); !it.atEnd(); ++it) {
+        if (auto *layout = it->layout)
+            layout->setCacheEnabled(enable);
+    }
+}
+
+void QTextDocumentLayout::setLayoutCacheLimit(int limit)
+{
+    Q_D(QTextDocumentLayout);
+    d->cacheLimit = qMax(0, limit);
+    d->updateLayoutCache();
+}
+
+int QTextDocumentLayout::layoutCacheLimit() const
+{
+    Q_D(const QTextDocumentLayout);
+    return d->cacheLimit;
+}
+
+void QTextDocumentLayout::setTextOutlinePen(const QPen &pen)
+{
+    Q_D(QTextDocumentLayout);
+    if (pen == d->outlinePen)
+        return;
+    d->outlinePen = pen;
+    d->outlineMargin = 0;
+    d->outlineFormat = QTextCharFormat();
+    if (pen.style() != Qt::NoPen && pen.widthF() > 0) {
+        const bool miter = pen.joinStyle() == Qt::MiterJoin || pen.joinStyle() == Qt::SvgMiterJoin;
+        d->outlineMargin = pen.widthF() * (miter ? qMax(qreal(1), pen.miterLimit()) : qreal(0.5));
+        d->outlineFormat.setTextOutline(pen);
+        d->outlineFormat.setForeground(Qt::NoBrush);
+        d->outlineFormat.setBackground(Qt::NoBrush);
+        d->outlineFormat.setProperty(TextOutlinePass, true);
+    }
+    emit update();
+}
+
+QPen QTextDocumentLayout::textOutlinePen() const
+{
+    Q_D(const QTextDocumentLayout);
+    return d->outlinePen;
+}
+
 void QTextDocumentLayout::draw(QPainter *painter, const PaintContext &context)
 {
     Q_D(QTextDocumentLayout);
@@ -3730,7 +3895,7 @@ void QTextDocumentLayout::draw(QPainter *painter, const PaintContext &context)
         return;
 
     if (context.clip.isValid()) {
-        d->ensureLayouted(QFixed::fromReal(context.clip.bottom()));
+        d->ensureLayouted(QFixed::fromReal(context.clip.bottom() + d->outlinePadding(painter)));
     } else {
         d->ensureLayoutFinished();
     }
@@ -3781,6 +3946,9 @@ static void markFrames(QTextFrame *current, int from, int oldLength, int length)
 void QTextDocumentLayout::documentChanged(int from, int oldLength, int length)
 {
     Q_D(QTextDocumentLayout);
+
+    if (d->cacheLimit)
+        d->updateLayoutCache();
 
     QTextBlock blockIt = document()->findBlock(from);
     QTextBlock endIt = document()->findBlock(qMax(0, from + length - 1));
@@ -3841,7 +4009,8 @@ void QTextDocumentLayout::documentChanged(int from, int oldLength, int length)
         updateRect = QRectF(QPointF(0, 0), QSizeF(qreal(INT_MAX), qreal(INT_MAX)));
     }
 
-    emit update(updateRect);
+    const qreal margin = d->outlineMargin;
+    emit update(updateRect.adjusted(-margin, -margin, margin, margin));
 }
 
 QRectF QTextDocumentLayout::doLayout(int from, int oldLength, int length)

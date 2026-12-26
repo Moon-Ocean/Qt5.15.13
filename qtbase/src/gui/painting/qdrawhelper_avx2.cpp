@@ -76,20 +76,19 @@ BYTE_MUL_AVX2(__m256i &pixelVector, __m256i alphaChannel, __m256i colorMask, __m
 }
 
 #ifdef Q_OS_WIN
-static Q_ALWAYS_INLINE __m256i Q_DECL_VECTORCALL mixLcd(__m256i ink, __m256i dst, __m256i alpha)
-{
-    const auto inverse = _mm256_xor_si256(alpha, _mm256_set1_epi16(255));
-    const auto sum = _mm256_add_epi16(_mm256_mullo_epi16(ink, alpha), _mm256_mullo_epi16(dst, inverse));
-    const auto rounded = _mm256_add_epi16(_mm256_add_epi16(sum, _mm256_srli_epi16(sum, 8)),
-                                          _mm256_set1_epi16(128));
-    return _mm256_srli_epi16(rounded, 8);
-}
-
 void qt_blitLcdMask_avx2(uchar *dst, int stride, const uchar *bits, int bpl,
                          int width, int height, QRgb color)
 {
-    const auto zero = _mm256_setzero_si256();
-    const auto ink = _mm256_unpacklo_epi8(_mm256_set1_epi32(color), zero);
+    // Center the two colors at 128. With complementary weights the signed
+    // sum fits in 16 bits, so maddubs cannot saturate. Undo the bias before
+    // rounding in exactly the same way as the scalar LCD blitter.
+    const auto bias = _mm256_set1_epi8(char(0x80));
+    const auto ink = _mm256_xor_si256(_mm256_set1_epi32(color), bias);
+    const auto round = [](__m256i value) {
+        const auto sum = _mm256_add_epi16(value, _mm256_set1_epi16(128 * 255));
+        return _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(sum, _mm256_srli_epi16(sum, 8)),
+                                                  _mm256_set1_epi16(128)), 8);
+    };
     const auto alpha = _mm256_set1_epi32(0xff000000);
     const auto tail = _mm256_cmpgt_epi32(_mm256_set1_epi32(width & 7),
                                          _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
@@ -102,9 +101,11 @@ void qt_blitLcdMask_avx2(uchar *dst, int stride, const uchar *bits, int bpl,
                                 : _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x));
             const auto a = last ? _mm256_maskload_epi32(reinterpret_cast<const int *>(src + x), tail)
                                 : _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + x));
-            const auto lo = mixLcd(ink, _mm256_unpacklo_epi8(d, zero), _mm256_unpacklo_epi8(a, zero));
-            const auto hi = mixLcd(ink, _mm256_unpackhi_epi8(d, zero), _mm256_unpackhi_epi8(a, zero));
-            auto result = _mm256_packus_epi16(lo, hi);
+            const auto bg = _mm256_xor_si256(d, bias);
+            const auto inv = _mm256_xor_si256(a, _mm256_set1_epi8(-1));
+            const auto lo = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(inv, a), _mm256_unpacklo_epi8(bg, ink));
+            const auto hi = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(inv, a), _mm256_unpackhi_epi8(bg, ink));
+            auto result = _mm256_packus_epi16(round(lo), round(hi));
             // For translucent targets Qt rounds the two terms separately.
             if (!_mm256_testc_si256(d, last ? _mm256_and_si256(alpha, tail) : alpha)) {
                 const auto gray = _mm256_shuffle_epi8(a, _mm256_setr_epi8(

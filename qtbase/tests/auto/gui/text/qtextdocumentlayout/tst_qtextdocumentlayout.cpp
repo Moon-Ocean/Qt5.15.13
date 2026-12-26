@@ -48,6 +48,8 @@ private slots:
     void cleanup();
     void cleanupTestCase();
     void defaultPageSizeHandling();
+    void blockCacheLimit();
+    void outlinePaintPolicy();
     void idealWidth();
     void lineSeparatorFollowingTable();
 #ifndef QT_NO_WIDGETS
@@ -82,6 +84,61 @@ void tst_QTextDocumentLayout::cleanupTestCase()
         QFile::remove(QLatin1String("expected.png"));
         QFile::remove(QLatin1String("img.png"));
     }
+}
+
+void tst_QTextDocumentLayout::blockCacheLimit()
+{
+    auto *layout = doc->documentLayout();
+    doc->setPlainText("abc");
+    doc->size();
+    QVERIFY(!doc->begin().layout()->cacheEnabled());
+    QVERIFY(layout->setProperty("layoutCacheLimit", 6));
+    QVERIFY(doc->begin().layout()->cacheEnabled());
+    QTextCursor cursor(doc);
+    cursor.movePosition(QTextCursor::End);
+    cursor.insertText("\nd");
+    doc->size();
+    QCOMPARE(doc->characterCount(), 6);
+    QVERIFY(doc->lastBlock().layout()->cacheEnabled());
+    cursor.insertText("e");
+    QVERIFY(!doc->begin().layout()->cacheEnabled());
+    QVERIFY(!doc->lastBlock().layout()->cacheEnabled());
+    doc->undo();
+    QVERIFY(doc->begin().layout()->cacheEnabled());
+    QVERIFY(layout->setProperty("layoutCacheLimit", 0));
+    QVERIFY(!doc->begin().layout()->cacheEnabled());
+}
+
+void tst_QTextDocumentLayout::outlinePaintPolicy()
+{
+    QFont font;
+    font.setPixelSize(21);
+    doc->setDefaultFont(font);
+    doc->setPlainText("WAV\nHello");
+    auto *layout = doc->documentLayout();
+    const QSizeF size = doc->size();
+    const int revision = doc->revision();
+    const auto render = [&](int step) {
+        QImage image(320, 160, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.translate(20.25, 20.75);
+        painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+        for (int y = 0; y < image.height(); y += step)
+            doc->drawContents(&painter, QRectF(-20.25, y - 20.75, image.width(), step));
+        return image;
+    };
+    const auto plain = render(160);
+    const QPen outline(Qt::red, 12, Qt::SolidLine, Qt::FlatCap, Qt::RoundJoin);
+    QVERIFY(layout->setProperty("textOutlinePen", outline));
+    const auto outlined = render(160);
+    QVERIFY(outlined != plain);
+    QCOMPARE(render(8), outlined);
+    QCOMPARE(doc->size(), size);
+    QCOMPARE(doc->revision(), revision);
+    QVERIFY(!doc->isUndoAvailable());
+    QVERIFY(layout->setProperty("textOutlinePen", QPen(Qt::NoPen)));
+    QCOMPARE(render(160), plain);
 }
 
 void tst_QTextDocumentLayout::defaultPageSizeHandling()

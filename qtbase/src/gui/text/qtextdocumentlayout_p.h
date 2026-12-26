@@ -54,9 +54,13 @@
 #include <QtGui/private/qtguiglobal_p.h>
 #include "QtGui/qabstracttextdocumentlayout.h"
 #include "QtGui/qtextoption.h"
+#include <QtGui/qpen.h>
 #include "QtGui/qtextobject.h"
 
 QT_BEGIN_NAMESPACE
+
+// Internal marker for the extra pass. It must never paint inline objects twice.
+constexpr int TextOutlinePass = 0x5013;
 
 class QTextListFormat;
 class QTextTableCell;
@@ -66,6 +70,9 @@ class Q_GUI_EXPORT QTextDocumentLayout : public QAbstractTextDocumentLayout
 {
     Q_DECLARE_PRIVATE(QTextDocumentLayout)
     Q_OBJECT
+    // Opt-in paint policy. Neither setting is part of document contents or undo.
+    Q_PROPERTY(int layoutCacheLimit READ layoutCacheLimit WRITE setLayoutCacheLimit)
+    Q_PROPERTY(QPen textOutlinePen READ textOutlinePen WRITE setTextOutlinePen)
     Q_PROPERTY(int cursorWidth READ cursorWidth WRITE setCursorWidth)
     Q_PROPERTY(qreal idealWidth READ idealWidth)
     Q_PROPERTY(bool contentHasAlignment READ contentHasAlignment)
@@ -78,6 +85,11 @@ public:
 
     int pageCount() const override;
     QSizeF documentSize() const override;
+
+    void setLayoutCacheLimit(int limit);
+    int layoutCacheLimit() const;
+    void setTextOutlinePen(const QPen &pen);
+    QPen textOutlinePen() const;
 
     void setCursorWidth(int width);
     int cursorWidth() const;

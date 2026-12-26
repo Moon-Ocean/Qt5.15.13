@@ -892,7 +892,8 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
 #endif
         {
             image = QImage(width, height, QImage::Format_RGB32);
-            image.fill(0xffffffff);
+            if (image.isNull())
+                return image;
         }
 
 #if defined(QT_USE_DIRECTWRITE2)
@@ -1002,16 +1003,19 @@ void QWindowsFontEngineDirectWrite::renderGlyphRun(QImage *destination,
     g *= 255.0;
     b *= 255.0;
 
-    const int size = width * height * 3;
-    if (size > 0) {
+    if (width > 0 && height > 0 && width <= INT_MAX / 3 / height) {
+        const int size = width * height * 3;
         RECT rect;
         rect.left = boundingRect.left();
         rect.top = boundingRect.top();
         rect.right = boundingRect.right();
         rect.bottom = boundingRect.bottom();
 
-        QVarLengthArray<BYTE, 1024> alphaValueArray(size);
-        BYTE *alphaValues = alphaValueArray.data();
+        // For RGB32 the packed triples fit at the end of the destination.
+        // Expanding forwards consumes each sample before it can be overwritten.
+        const bool color = destination->hasAlphaChannel();
+        QVarLengthArray<BYTE, 1024> alphaValueArray(color ? size : 0);
+        BYTE *alphaValues = color ? alphaValueArray.data() : destination->bits() + width * height;
         memset(alphaValues, 0, size);
 
         HRESULT hr = glyphAnalysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1,
@@ -1019,7 +1023,7 @@ void QWindowsFontEngineDirectWrite::renderGlyphRun(QImage *destination,
                                                        alphaValues,
                                                        size);
         if (SUCCEEDED(hr)) {
-            if (destination->hasAlphaChannel()) {
+            if (color) {
                 for (int y = 0; y < height; ++y) {
                     uint *dest = reinterpret_cast<uint *>(destination->scanLine(y));
                     BYTE *src = alphaValues + width * 3 * y;
@@ -1039,24 +1043,19 @@ void QWindowsFontEngineDirectWrite::renderGlyphRun(QImage *destination,
                 }
 
             } else {
-                for (int y = 0; y < height; ++y) {
-                    uint *dest = reinterpret_cast<uint *>(destination->scanLine(y));
-                    BYTE *src = alphaValues + width * 3 * y;
-
-                    for (int x = 0; x < width; ++x) {
-                        dest[x] = *(src + 0) << 16
-                                | *(src + 1) << 8
-                                | *(src + 2);
-
-                        src += 3;
-                    }
-                }
+                auto *pixels = reinterpret_cast<uint *>(destination->bits());
+                for (int i = 0; i < width * height; ++i, alphaValues += 3)
+                    pixels[i] = (alphaValues[0] << 16) | (alphaValues[1] << 8) | alphaValues[2];
             }
         } else {
+            if (!color)
+                destination->fill(0xffffffff);
             qErrnoWarning("%s: CreateAlphaTexture failed", __FUNCTION__);
         }
     } else {
-        qWarning("%s: Glyph has no bounds", __FUNCTION__);
+        if (!destination->hasAlphaChannel())
+            destination->fill(0xffffffff);
+        qWarning("%s: Invalid glyph bounds", __FUNCTION__);
     }
 }
 
@@ -1074,6 +1073,8 @@ QT_WARNING_POP
     QVariantMap features;
     features.insert(QStringLiteral("rawTextCoverage"), true);
     features.insert(QStringLiteral("positionedTextCoverage"), true);
+    // Raw A32 masks use only immutable face data and a per-call DirectWrite analysis.
+    features.insert(QStringLiteral("parallelTextCoverage"), true);
     // Use design advances and legacy kerning only for unstretched faces.
     // Repeat for resized clones, whose design-to-pixel scale is different.
     if (m_unitsPerEm > 0 && fontDef.pixelSize > 0 && fontDef.pixelSize <= m_unitsPerEm
@@ -1139,7 +1140,7 @@ QFont::HintingPreference QWindowsFontEngineDirectWrite::deviceHint(qreal pixelSi
 
 // Resolve the optional raster extension once, keeping this plugin usable
 // with an unmodified QtGui. Other glyph consumers retain ordinary grayscale.
-enum class Ink { Default, Light, Dark, Raw };
+enum class Ink { Default, Light, Dark, Raw, Direct };
 
 static Ink currentInk()
 {
@@ -1152,6 +1153,9 @@ static Ink currentInk()
     static const auto light = gui ? reinterpret_cast<Query>(GetProcAddress(gui, "qt_pixpin_fillingLightInkCache")) : nullptr;
     static const auto dark = gui ? reinterpret_cast<Query>(GetProcAddress(gui, "qt_pixpin_fillingDarkInkCache")) : nullptr;
     static const auto raw = gui ? reinterpret_cast<Query>(GetProcAddress(gui, "qt_pixpin_fillingRawInkCache")) : nullptr;
+    static const auto direct = gui ? reinterpret_cast<Query>(GetProcAddress(gui, "qt_pixpin_directTextMask")) : nullptr;
+    if (direct && direct())
+        return Ink::Direct;
     if (raw && raw())
         return Ink::Raw;
     if (light && light())
@@ -1199,6 +1203,12 @@ QImage QWindowsFontEngineDirectWrite::alphaRGBMapForGlyph(glyph_t t,
                                                           QFixed subPixelPosition,
                                                           const QTransform &xform)
 {
+    // Only texture atlases need padding. A standalone mask uses the exact
+    // bounds and origin returned by its own DirectWrite analysis.
+    const Ink ink = m_adaptiveSmoothing ? currentInk() : Ink::Default;
+    if (ink == Ink::Direct)
+        return imageForGlyph(t, subPixelPosition, 0, xform);
+
     QImage mask = imageForGlyph(t,
                                 subPixelPosition,
                                 glyphMargin(QFontEngine::Format_A32),
@@ -1210,7 +1220,6 @@ QImage QWindowsFontEngineDirectWrite::alphaRGBMapForGlyph(glyph_t t,
     if (m_adaptiveSmoothing && (grayscale || !bold || !keepLcd) && mask.format() == QImage::Format_RGB32) {
         static const InkCoverage light(Ink::Light);
         static const InkCoverage dark(Ink::Dark);
-        const Ink ink = currentInk();
         if (ink == Ink::Raw)
             return mask;
         const InkCoverage *curve = ink == Ink::Light ? &light : ink == Ink::Dark ? &dark : nullptr;
