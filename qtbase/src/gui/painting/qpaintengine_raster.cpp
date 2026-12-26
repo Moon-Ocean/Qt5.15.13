@@ -2906,6 +2906,77 @@ static QWindowsTextMask windowsTextMask()
     return QWindowsTextMask::Neutral;
 }
 
+// Sample the stroked path in device space. The LCD filter needs one neighbour
+// on either side even when a repaint clips the run in the middle of a glyph.
+bool QRasterPaintEngine::drawTextOutline(const QPainterPath &path, bool noSubpixel)
+{
+    ensurePen();
+    ensureRasterState();
+    auto *s = state();
+    const auto *buffer = rasterBuffer();
+    static const auto preferred = windowsTextMask();
+    const auto *clip = clipData();
+    if (preferred == QWindowsTextMask::Default || !s->flags.fast_text || !s->penData.alphaRGBBlit
+            || (clip && !clip->hasRectClip) || s->pen.style() != Qt::SolidLine || s->pen.isCosmetic()
+            || s->matrix.type() > QTransform::TxScale || s->matrix.m11() <= 0 || s->matrix.m22() <= 0
+            || (buffer->format != QImage::Format_RGB32 && buffer->format != QImage::Format_ARGB32_Premultiplied))
+        return false;
+
+    if (s->pen.joinStyle() != Qt::SvgMiterJoin && s->pen.joinStyle() != Qt::RoundJoin)
+        return false;
+    const qreal limit = s->pen.joinStyle() == Qt::RoundJoin ? 1 : qMax(qreal(1), s->pen.miterLimit());
+    const qreal pad = s->pen.widthF() * limit * 0.5;
+    const QRectF shape = path.controlPointRect().adjusted(-pad, -pad, pad, pad);
+    QRectF bounds = s->matrix.mapRect(shape).adjusted(-1, -1, 1, 1);
+    bounds &= QRectF(0, 0, buffer->width(), buffer->height());
+    if (clip)
+        bounds &= clip->clipRect;
+    if (bounds.isEmpty())
+        return true;
+    const QRect rect = bounds.toAlignedRect();
+    constexpr int samples = 4;
+    if (rect.width() > 32767 / samples - 2 || rect.height() > 32767)
+        return false;
+    QImage coverage((rect.width() + 2) * samples, rect.height(), QImage::Format_Alpha8);
+    if (coverage.isNull())
+        return false;
+    coverage.fill(0);
+    QPainter maskPainter(&coverage);
+    maskPainter.setRenderHint(QPainter::Antialiasing);
+    maskPainter.setTransform(s->matrix * QTransform::fromTranslate(1 - rect.x(), -rect.y())
+                             * QTransform::fromScale(samples, 1));
+    QPen pen = s->pen;
+    pen.setColor(Qt::white);
+    maskPainter.strokePath(path, pen);
+    maskPainter.end();
+
+    // As in Skia src/core/SkScalerContext.cpp, sample a Gaussian (sigma 5/3)
+    // over three pixels. The outer channels are shifted by a third pixel.
+    // The integer weights sum to 272, with 256 representing full coverage.
+    const auto filtered = [](const uchar *p) {
+        constexpr int first[] = { 3, 11, 28, 51, 64, 57, 36, 16, 5, 1 };
+        constexpr int middle[] = { 2, 8, 22, 43, 61 };
+        int r = 0, g = 0, b = 0;
+        for (int i = 0; i < 10; ++i) {
+            r += first[i] * p[i];
+            b += first[i] * p[11 - i];
+        }
+        for (int i = 0; i < 5; ++i)
+            g += middle[i] * (p[i + 1] + p[10 - i]);
+        return qRgb(qMin(255, r >> 8), qMin(255, g >> 8), qMin(255, b >> 8));
+    };
+    const auto mask = noSubpixel ? QWindowsTextMask::Neutral : preferred;
+    QScopedValueRollback<QWindowsTextMask> scope(currentMask, mask);
+    QVarLengthArray<QRgb, 512> row(rect.width());
+    for (int y = 0; y < rect.height(); ++y) {
+        const uchar *src = coverage.constScanLine(y);
+        for (int x = 0; x < rect.width(); ++x, src += samples)
+            row[x] = filtered(src);
+        alphaPenBlt(row.constData(), rect.width() * 4, 32, rect.x(), rect.y() + y, rect.width(), 1, true);
+    }
+    return true;
+}
+
 extern "C" Q_GUI_EXPORT bool qt_pixpin_fillingLightInkCache()
 {
     return currentInkCache == &lightInkCache;
@@ -2988,7 +3059,8 @@ bool QRasterPaintEngine::drawCachedGlyphs(int numGlyphs, const glyph_t *glyphs,
                     && fontEngine->userData().toMap().value(QStringLiteral("rawTextCoverage")).toBool()) {
                 cacheContext = &rawInkCache;
                 mask = (fontEngine->fontDef.styleStrategy & QFont::NoSubpixelAntialias)
-                        || s->matrix.type() > QTransform::TxTranslate
+                        || s->matrix.type() > QTransform::TxScale || s->matrix.m11() <= 0
+                        || s->matrix.m22() <= 0
                         ? QWindowsTextMask::Neutral : preferred;
             } else if (qMin(qMin(qRed(pen), qGreen(pen)), qBlue(pen)) >= 224)
                 cacheContext = &lightInkCache;

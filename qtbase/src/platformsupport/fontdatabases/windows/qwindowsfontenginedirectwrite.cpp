@@ -786,54 +786,67 @@ QFixed QWindowsFontEngineDirectWrite::subPixelPositionForX(QFixed x) const
     return QFixed::fromFixed(((fraction + 8) / 16) * 16);
 }
 
+// Keep the cache bounds and mask in sync, including fractional origins and scaling.
+// The pointers in the DirectWrite run refer to storage owned by this object.
+struct QWindowsFontEngineDirectWrite::GlyphRun
+{
+    Q_DISABLE_COPY_MOVE(GlyphRun)
+    UINT16 index;
+    FLOAT advance = 0;
+    DWRITE_GLYPH_OFFSET offset = {};
+    DWRITE_GLYPH_RUN run = {};
+    DWRITE_MATRIX matrix = {};
+    DWRITE_RENDERING_MODE rendering;
+    DWRITE_MEASURING_MODE measuring = DWRITE_MEASURING_MODE_NATURAL;
+
+    GlyphRun(const QWindowsFontEngineDirectWrite &engine, glyph_t glyph, QFixed x, const QTransform &t)
+        : index(glyph)
+    {
+        run.fontFace = engine.m_directWriteFontFace;
+        run.fontEmSize = engine.fontDef.pixelSize;
+        run.glyphCount = 1;
+        run.glyphIndices = &index;
+        run.glyphAdvances = &advance;
+        run.glyphOffsets = &offset;
+        matrix.dx = x.toReal();
+        matrix.m11 = t.m11();
+        matrix.m12 = t.m12();
+        matrix.m21 = t.m21();
+        matrix.m22 = t.m22();
+
+        auto hint = engine.renderingHint();
+        if (engine.m_adaptiveSmoothing && t.type() <= QTransform::TxScale
+                && matrix.m11 > 0 && matrix.m22 > 0) {
+            // DirectWrite selects bitmap strikes and grid fitting from the em size.
+            run.fontEmSize *= matrix.m22;
+            matrix.m11 /= matrix.m22;
+            matrix.m22 = 1;
+            hint = engine.deviceHint(run.fontEmSize);
+            if (hint == QFont::PreferFullHinting)
+                measuring = DWRITE_MEASURING_MODE_GDI_CLASSIC;
+        }
+        rendering = hintingPreferenceToRenderingMode(hint);
+    }
+
+    HRESULT analyze(IDWriteFactory *factory, IDWriteGlyphRunAnalysis **result) const
+    {
+        return factory->CreateGlyphRunAnalysis(&run, 1.0f, &matrix, rendering, measuring, 0, 0, result);
+    }
+};
+
 QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                                              QFixed subPixelPosition,
                                              int margin,
                                              const QTransform &originalTransform,
                                              const QColor &color)
 {
-    UINT16 glyphIndex = t;
-    FLOAT glyphAdvance = 0;
-
-    DWRITE_GLYPH_OFFSET glyphOffset;
-    glyphOffset.advanceOffset = 0;
-    glyphOffset.ascenderOffset = 0;
-
-    DWRITE_GLYPH_RUN glyphRun;
-    glyphRun.fontFace = m_directWriteFontFace;
-    glyphRun.fontEmSize = fontDef.pixelSize;
-    glyphRun.glyphCount = 1;
-    glyphRun.glyphIndices = &glyphIndex;
-    glyphRun.glyphAdvances = &glyphAdvance;
-    glyphRun.isSideways = false;
-    glyphRun.bidiLevel = 0;
-    glyphRun.glyphOffsets = &glyphOffset;
-
     QTransform xform = originalTransform;
     if (fontDef.stretch != 100 && fontDef.stretch != QFont::AnyStretch)
         xform.scale(fontDef.stretch / 100.0, 1.0);
 
-    DWRITE_MATRIX transform;
-    transform.dx = subPixelPosition.toReal();
-    transform.dy = 0;
-    transform.m11 = xform.m11();
-    transform.m12 = xform.m12();
-    transform.m21 = xform.m21();
-    transform.m22 = xform.m22();
-
-    DWRITE_RENDERING_MODE renderMode =
-            hintingPreferenceToRenderingMode(renderingHint());
-
-    IDWriteGlyphRunAnalysis *glyphAnalysis = NULL;
-    HRESULT hr = m_fontEngineData->directWriteFactory->CreateGlyphRunAnalysis(
-                &glyphRun,
-                1.0f,
-                &transform,
-                renderMode,
-                DWRITE_MEASURING_MODE_NATURAL,
-                0.0, 0.0,
-                &glyphAnalysis
-                );
+    const GlyphRun glyph(*this, t, subPixelPosition, xform);
+    IDWriteGlyphRunAnalysis *glyphAnalysis = nullptr;
+    HRESULT hr = glyph.analyze(m_fontEngineData->directWriteFactory, &glyphAnalysis);
 
     if (SUCCEEDED(hr)) {
         const auto releaseAnalysis = qScopeGuard([glyphAnalysis] { glyphAnalysis->Release(); });
@@ -867,7 +880,7 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                                                                                   reinterpret_cast<void **>(&factory2)))) {
             hr = factory2->TranslateColorGlyphRun(0.0f,
                                                   0.0f,
-                                                  &glyphRun,
+                                                  &glyph.run,
                                                   NULL,
                                                   DWRITE_MEASURING_MODE_NATURAL,
                                                   NULL,
@@ -905,8 +918,8 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                 hr = m_fontEngineData->directWriteFactory->CreateGlyphRunAnalysis(
                             &colorGlyphRun->glyphRun,
                             1.0f,
-                            &transform,
-                            renderMode,
+                            &glyph.matrix,
+                            glyph.rendering,
                             DWRITE_MEASURING_MODE_NATURAL,
                             0.0, 0.0,
                             &colorGlyphsAnalysis
@@ -1067,25 +1080,56 @@ QT_WARNING_POP
     }
 
     setUserData(features);
-    const int ppem = qRound(fontDef.pixelSize);
-    // The OpenType gasp ranges are face-specific. Regular and bold can
-    // switch to symmetric smoothing at different physical pixel sizes.
-    const QByteArray gasp = getSfntTable(MAKE_TAG('g', 'a', 's', 'p'));
-    bool symmetric = ppem > 20;
-    if (gasp.size() >= 4 && qFromBigEndian<quint16>(gasp.constData()) == 1) {
-        const int count = qFromBigEndian<quint16>(gasp.constData() + 2);
-        if (count <= (gasp.size() - 4) / 4) {
-            const char *range = gasp.constData() + 4;
+    m_gasp = getSfntTable(MAKE_TAG('g', 'a', 's', 'p'));
+    // TrueType maxp v1 records the maximum glyph instruction length at offset 26.
+    const QByteArray maxp = getSfntTable(MAKE_TAG('m', 'a', 'x', 'p'));
+    m_hasBytecode = maxp.size() >= 32 && qFromBigEndian<quint32>(maxp.constData()) == 0x00010000
+            && qFromBigEndian<quint16>(maxp.constData() + 26) != 0;
+
+    // OpenType EBLC v2 has one 48-byte bitmapSize record per strike.
+    // Ignore sparse icon strikes and non-square pixels, as in Skia's DW scaler.
+    const QByteArray eblc = getSfntTable(MAKE_TAG('E', 'B', 'L', 'C'));
+    if (eblc.size() >= 8 && qFromBigEndian<quint32>(eblc.constData()) == 0x00020000) {
+        const quint32 count = qFromBigEndian<quint32>(eblc.constData() + 4);
+        if (count <= quint32((eblc.size() - 8) / 48)) {
+            const char *record = eblc.constData() + 8;
+            for (quint32 i = 0; i < count; ++i, record += 48) {
+                const int first = qFromBigEndian<quint16>(record + 40);
+                const int last = qFromBigEndian<quint16>(record + 42);
+                if (last >= first + 3 && record[44] == record[45])
+                    m_bitmapSizes.append(record[45]);
+            }
+        }
+    }
+    m_renderingHint = deviceHint(fontDef.pixelSize);
+    if (m_renderingHint == QFont::PreferFullHinting)
+        m_renderingHint = QFont::PreferNoHinting; // Do not rotate or mirror bitmap strikes.
+}
+
+QFont::HintingPreference QWindowsFontEngineDirectWrite::deviceHint(qreal pixelSize) const
+{
+    if (pixelSize > 65535)
+        return QFont::PreferNoHinting;
+    const int ppem = qRound(pixelSize);
+    const int strike = qRound(pixelSize * 64) / 64;
+    if (strike > 0 && strike < 256 && m_bitmapSizes.contains(char(strike)))
+        return QFont::PreferFullHinting;
+
+    // Select smoothing at the actual device size, not the layout font size.
+    if (m_gasp.size() >= 4 && qFromBigEndian<quint16>(m_gasp.constData()) == 1) {
+        const int count = qFromBigEndian<quint16>(m_gasp.constData() + 2);
+        if (count <= (m_gasp.size() - 4) / 4) {
+            const char *range = m_gasp.constData() + 4;
             for (int i = 0; i < count; ++i, range += 4) {
                 if (ppem <= qFromBigEndian<quint16>(range)) {
                     constexpr quint16 symmetricSmoothing = 0x0008;
-                    symmetric = (qFromBigEndian<quint16>(range + 2) & symmetricSmoothing) != 0;
-                    break;
+                    return (qFromBigEndian<quint16>(range + 2) & symmetricSmoothing)
+                            ? QFont::PreferNoHinting : QFont::PreferVerticalHinting;
                 }
             }
         }
     }
-    m_renderingHint = symmetric ? QFont::PreferNoHinting : QFont::PreferVerticalHinting;
+    return pixelSize > 20 || !m_hasBytecode ? QFont::PreferNoHinting : QFont::PreferVerticalHinting;
 }
 
 // Resolve the optional raster extension once, keeping this plugin usable
@@ -1234,57 +1278,20 @@ glyph_metrics_t QWindowsFontEngineDirectWrite::alphaMapBoundingBox(glyph_t glyph
                                                                    const QTransform &originalTransform,
                                                                    GlyphFormat format)
 {
-    Q_UNUSED(format);
-
     QTransform matrix = originalTransform;
     if (fontDef.stretch != 100 && fontDef.stretch != QFont::AnyStretch)
         matrix.scale(fontDef.stretch / 100.0, 1.0);
 
     glyph_metrics_t bbox = QFontEngine::boundingBox(glyph, matrix); // To get transformed advance
 
-    UINT16 glyphIndex = glyph;
-    FLOAT glyphAdvance = 0;
-
-    DWRITE_GLYPH_OFFSET glyphOffset;
-    glyphOffset.advanceOffset = 0;
-    glyphOffset.ascenderOffset = 0;
-
-    DWRITE_GLYPH_RUN glyphRun;
-    glyphRun.fontFace = m_directWriteFontFace;
-    glyphRun.fontEmSize = fontDef.pixelSize;
-    glyphRun.glyphCount = 1;
-    glyphRun.glyphIndices = &glyphIndex;
-    glyphRun.glyphAdvances = &glyphAdvance;
-    glyphRun.isSideways = false;
-    glyphRun.bidiLevel = 0;
-    glyphRun.glyphOffsets = &glyphOffset;
-
-    DWRITE_MATRIX transform;
-    transform.dx = subPixelPosition.toReal();
-    transform.dy = 0;
-    transform.m11 = matrix.m11();
-    transform.m12 = matrix.m12();
-    transform.m21 = matrix.m21();
-    transform.m22 = matrix.m22();
-
-    DWRITE_RENDERING_MODE renderMode =
-            hintingPreferenceToRenderingMode(renderingHint());
-
-    IDWriteGlyphRunAnalysis *glyphAnalysis = NULL;
-    HRESULT hr = m_fontEngineData->directWriteFactory->CreateGlyphRunAnalysis(
-                &glyphRun,
-                1.0f,
-                &transform,
-                renderMode,
-                DWRITE_MEASURING_MODE_NATURAL,
-                0.0, 0.0,
-                &glyphAnalysis
-                );
-
-    if (SUCCEEDED(hr)) {
-        RECT rect;
-        glyphAnalysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &rect);
+    const GlyphRun run(*this, glyph, subPixelPosition, matrix);
+    IDWriteGlyphRunAnalysis *glyphAnalysis = nullptr;
+    if (SUCCEEDED(run.analyze(m_fontEngineData->directWriteFactory, &glyphAnalysis))) {
+        RECT rect = {};
+        const HRESULT hr = glyphAnalysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &rect);
         glyphAnalysis->Release();
+        if (FAILED(hr))
+            return glyph_metrics_t();
 
         int margin = glyphMargin(format);
 

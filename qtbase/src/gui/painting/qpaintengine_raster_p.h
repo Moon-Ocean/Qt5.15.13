@@ -212,6 +212,7 @@ public:
     HDC getDC() const;
     void releaseDC(HDC hdc) const;
     static bool clearTypeFontsEnabled();
+    bool drawTextOutline(const QPainterPath &path, bool noSubpixel);
 #endif
 
     QRasterBuffer *rasterBuffer();
@@ -451,6 +452,10 @@ public:
     QPainter::CompositionMode compositionMode;
     QImage::Format format;
     QImage colorizeBitmap(const QImage &image, const QColor &color);
+#ifdef Q_OS_WIN
+    const uchar *textOutlineCoverage = nullptr;
+    static const uchar *outlineCurve(QRgb color);
+#endif
 
 private:
     int m_width;

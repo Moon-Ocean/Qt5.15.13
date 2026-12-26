@@ -60,6 +60,11 @@
 
 #include "qfontengine_p.h"
 #include <private/qpainter_p.h>
+#ifdef Q_OS_WIN
+#include <private/qpaintengine_raster_p.h>
+#include <QtCore/qscopedvaluerollback.h>
+#include <cmath>
+#endif
 
 QT_BEGIN_NAMESPACE
 
@@ -2696,8 +2701,36 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
             QPainterPath path;
             path.setFillRule(Qt::WindingFill);
 
-            if (gf.glyphs.numGlyphs)
-                gf.fontEngine->addOutlineToPath(pos.x(), pos.y(), gf.glyphs, &path, gf.flags);
+            QGlyphLayout outlineGlyphs = gf.glyphs;
+#ifdef Q_OS_WIN
+            static const bool adaptive = qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical"
+                    && qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto";
+            const QPen outlinePen = format.textOutline();
+            const bool adaptiveOutline = adaptive && p->pen().style() == Qt::NoPen
+                    && outlinePen.brush().style() == Qt::SolidPattern && outlinePen.color().alpha() == 255
+                    && p->compositionMode() == QPainter::CompositionMode_SourceOver
+                    && p->paintEngine() && p->paintEngine()->type() == QPaintEngine::Raster;
+            QVarLengthArray<QFixedPoint> offsets;
+            const QTransform device = p->deviceTransform();
+            if (adaptiveOutline && device.type() <= QTransform::TxScale && device.m11() > 0
+                    && !qFuzzyIsNull(device.m11())
+                    && !(gf.flags & QTextItem::RightToLeft)) {
+                // DirectWrite caches glyphs at quarter-pixel x positions. Snap the
+                // outline only, without changing layout, advances or caret positions.
+                offsets.resize(outlineGlyphs.numGlyphs);
+                qreal x = pos.x();
+                for (int i = 0; i < outlineGlyphs.numGlyphs; ++i) {
+                    offsets[i] = outlineGlyphs.offsets[i];
+                    const qreal px = (x + offsets[i].x.toReal()) * device.m11() + device.dx();
+                    const qreal delta = std::round(px * 4) * 0.25 - px;
+                    offsets[i].x += QFixed::fromReal(delta / device.m11());
+                    x += outlineGlyphs.effectiveAdvance(i).toReal();
+                }
+                outlineGlyphs.offsets = offsets.data();
+            }
+#endif
+            if (outlineGlyphs.numGlyphs)
+                gf.fontEngine->addOutlineToPath(pos.x(), pos.y(), outlineGlyphs, &path, gf.flags);
             if (gf.flags) {
                 const QFontEngine *fe = gf.fontEngine;
                 const qreal lw = fe->lineThickness().toReal();
@@ -2725,7 +2758,20 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
                 p->setBrush(p->pen().brush());
 
             p->setPen(format.textOutline());
-            p->drawPath(path);
+#ifdef Q_OS_WIN
+            // Match the text mask transfer only for the separate outline pass.
+            // Filled paths, translucent pens and other painter operations keep normal coverage.
+            if (adaptiveOutline) {
+                auto *engine = static_cast<QRasterPaintEngine *>(p->paintEngine());
+                QScopedValueRollback<const uchar *> scope(engine->rasterBuffer()->textOutlineCoverage,
+                        QRasterBuffer::outlineCurve(outlinePen.color().rgb()));
+                if (!engine->drawTextOutline(path, f.styleStrategy() & QFont::NoSubpixelAntialias))
+                    p->drawPath(path);
+            } else
+#endif
+            {
+                p->drawPath(path);
+            }
             p->restore();
         } else {
             if (noText)

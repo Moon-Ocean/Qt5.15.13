@@ -4529,6 +4529,16 @@ static void blend_color_argb(int count, const QSpan *spans, void *userData)
     const Operator op = getOperator(data, nullptr, 0);
     const uint color = data->solidColor.toArgb32();
 
+#ifdef Q_OS_WIN
+    if (const uchar *curve = data->rasterBuffer->textOutlineCoverage) {
+        while (count--) {
+            uint *target = reinterpret_cast<uint *>(data->rasterBuffer->scanLine(spans->y)) + spans->x;
+            op.funcSolid(target, spans->len, color, curve[spans->coverage]);
+            ++spans;
+        }
+        return;
+    }
+#endif
     if (op.mode == QPainter::CompositionMode_Source) {
         // inline for performance
         while (count--) {
@@ -6335,6 +6345,18 @@ private:
     uchar redBlue[Levels][256];
     uchar green[Levels][256];
 };
+
+static const WindowsTextCoverage &windowsTextCoverage()
+{
+    static const WindowsTextCoverage curves;
+    return curves;
+}
+
+const uchar *QRasterBuffer::outlineCurve(QRgb color)
+{
+    // A vector outline has one coverage sample per pixel, unlike LCD glyphs.
+    return windowsTextCoverage().forChannel(qGray(color), true);
+}
 #endif
 
 static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,
@@ -6362,7 +6384,7 @@ static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,
     const uchar *red = nullptr, *green = nullptr, *blue = nullptr;
     const uchar *curve = nullptr;
     if (adaptive && useGammaCorrection && color.isOpaque()) {
-        static const WindowsTextCoverage curves;
+        const auto &curves = windowsTextCoverage();
         curve = curves.forInk(c);
         red = curves.forChannel(qRed(c));
         green = curves.forChannel(qGreen(c), true);
@@ -6371,6 +6393,13 @@ static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,
 #endif
     const auto blendText = [=](quint32 *pixel, uint coverage) {
 #if defined(Q_OS_WIN)
+        // A transparent target cannot store separate subpixel alphas. Preserve
+        // the same neutral transfer as the vector fallback on cache edges.
+        if (rasterBuffer->textOutlineCoverage && qAlpha(*pixel) != 255) {
+            const int gray = (qRed(coverage) + qGreen(coverage) + qBlue(coverage)) / 3;
+            blend_pixel(*pixel, c, rasterBuffer->textOutlineCoverage[gray]);
+            return;
+        }
         if (curve && qAlpha(*pixel) == 255) {
             if (!(coverage & 0xffffff))
                 return;

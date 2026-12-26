@@ -137,6 +137,8 @@ private:
     }
     QImage imageForGlyph(glyph_t t, QFixed subPixelPosition, int margin, const QTransform &xform, const QColor &color = QColor());
     void collectMetrics();
+    QFont::HintingPreference deviceHint(qreal pixelSize) const;
+    struct GlyphRun;
     void renderGlyphRun(QImage *destination, float r, float g, float b, float a, IDWriteGlyphRunAnalysis *glyphAnalysis, const QRect &boundingRect);
     static QString filenameFromFontFile(IDWriteFontFile *fontFile);
 
@@ -158,6 +160,9 @@ private:
     QString m_uniqueFamilyName;
     QFont::HintingPreference m_renderingHint = QFont::PreferDefaultHinting;
     bool m_adaptiveSmoothing = false;
+    QByteArray m_gasp;
+    QByteArray m_bitmapSizes;
+    bool m_hasBytecode = false;
     struct AdvanceCache;
     QScopedPointer<AdvanceCache> m_advanceCache;
 };
