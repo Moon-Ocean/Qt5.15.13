@@ -272,3 +272,4 @@ work
 buildDir
 buildDir_del
 buildUniversal
+__pycache__/
