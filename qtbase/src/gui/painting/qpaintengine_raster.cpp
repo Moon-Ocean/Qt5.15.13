@@ -51,8 +51,9 @@
 #include <qbitmap.h>
 #include <qmath.h>
 #include <qrandom.h>
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 #include <QtCore/qcache.h>
+#include <qvarlengtharray.h>
 #include <private/qvectorpath_p.h>
 #endif
 
@@ -77,7 +78,6 @@
 #include <algorithm>
 
 #ifdef Q_OS_WIN
-#  include <qvarlengtharray.h>
 #  include <QtCore/qscopedvaluerollback.h>
 #  include <private/qfontengine_p.h>
 #  include <qt_windows.h>
@@ -2909,19 +2909,6 @@ static QWindowsTextMask windowsTextMask()
 #endif
     return QWindowsTextMask::Neutral;
 }
-
-// A font engine owns its identity, including the fallback slots of a multi
-// engine. A recycled engine address must never find an old run's mask.
-struct OutlineFontId : QFontEngineGlyphCache
-{
-    OutlineFontId() : QFontEngineGlyphCache(QFontEngine::Format_A8, QTransform())
-    {
-        static QAtomicInteger<quint64> next(0);
-        id = next.fetchAndAddRelaxed(1);
-    }
-    quint64 id;
-};
-
 static void blitLcdMask(QRasterBuffer *buffer, const QImage &image, const QRect &slice,
                         QPoint topLeft, QRgb color)
 {
@@ -2981,6 +2968,39 @@ static void drawLcdGlyphs(QRasterBuffer *buffer, const QClipData *clip, QFontEng
     }
 }
 
+#endif
+
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+// A font engine owns its identity, including the fallback slots of a multi
+// engine. A recycled engine address must never find an old run's mask.
+struct OutlineFontId : QFontEngineGlyphCache
+{
+    OutlineFontId() : QFontEngineGlyphCache(QFontEngine::Format_A8, QTransform())
+    {
+        static QAtomicInteger<quint64> next(0);
+        id = next.fetchAndAddRelaxed(1);
+    }
+    quint64 id;
+};
+
+struct OutlineInk
+{
+    QRgb color;
+#ifdef Q_OS_WIN
+    QWindowsTextMask mask;
+    const uchar *curve;
+#endif
+
+    bool operator==(const OutlineInk &other) const
+    {
+#ifdef Q_OS_WIN
+        if (mask != other.mask)
+            return false;
+#endif
+        return color == other.color;
+    }
+};
+
 struct GlyphStamp
 {
     quint64 id;
@@ -2991,8 +3011,7 @@ struct OutlineMask
 {
     QByteArray layout;
     QVector<GlyphStamp> glyphs;
-    QRgb ink;
-    QWindowsTextMask mask;
+    OutlineInk ink;
     QRectF shape;
     QRect rect;
     QImage image;
@@ -3132,6 +3151,11 @@ static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, cons
             || pen.widthF() * qMin(matrix.m11(), matrix.m22()) <= 1)
         return false;
     QFontEngine *engine = item.fontEngine;
+#ifdef Q_OS_MACOS
+    auto *multi = engine->type() == QFontEngine::Multi ? static_cast<QFontEngineMulti *>(engine) : nullptr;
+    if (!multi && engine->type() != QFontEngine::Mac)
+        return false;
+#else
     if (engine->type() == QFontEngine::Multi) {
         auto *multi = static_cast<QFontEngineMulti *>(engine);
         for (int i = 0; i < g.numGlyphs; ++i) {
@@ -3142,6 +3166,7 @@ static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, cons
     }
     if (engine->type() != QFontEngine::DirectWrite)
         return false;
+#endif
 
     QVarLengthArray<QFixedPoint> positions;
     QVarLengthArray<glyph_t> glyphs;
@@ -3185,7 +3210,19 @@ static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, cons
         if (!areas) {
             QPainterPath glyph;
             QFixedPoint zero;
-            engine->addGlyphsToPath(glyphs.data() + i, &zero, 1, &glyph, item.flags);
+            glyph_t index = glyphs[i];
+            QFontEngine *face = engine;
+#ifdef Q_OS_MACOS
+            // Keep the fallback slot in the cache key. CoreText expects only
+            // the glyph index from that face, without Qt's high byte.
+            if (multi) {
+                face = multi->engine(QFontEngineMulti::highByte(index));
+                if (!face || face->type() != QFontEngine::Mac)
+                    return false;
+                index &= 0x00ffffff;
+            }
+#endif
+            face->addGlyphsToPath(&index, &zero, 1, &glyph, item.flags);
             if (glyph.isEmpty())
                 continue;
             mapper.setMatrix(QTransform(matrix.m11(), 0, 0, matrix.m22(), placement[1], placement[2]));
@@ -3215,8 +3252,7 @@ static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, cons
     return !run.ink.isEmpty();
 }
 
-static void filterOutlineRow(QRgb *row, const uchar *src, int width, QRgb ink,
-                             QWindowsTextMask mask, const uchar *curve)
+static void filterOutlineRow(QRgb *row, const uchar *src, int width, const OutlineInk &ink)
 {
     // As in Skia src/core/SkScalerContext.cpp, sample a Gaussian (sigma 5/3)
     // over three pixels. Each channel sums to at most 272 * 255, so the
@@ -3234,6 +3270,16 @@ static void filterOutlineRow(QRgb *row, const uchar *src, int width, QRgb ink,
         return qRgb(qMin(255, int(sum >> 8) & 511), qMin(255, int(sum >> 28) & 511),
                     qMin(255, int(sum >> 48)));
     };
+#ifdef Q_OS_MACOS
+    // Use the same coverage for all channels, including on transparent layers.
+    // Cache premultiplied pixels so the normal SourceOver blitter can reuse them.
+    for (int x = 0; x < width; ++x, src += 4) {
+        const QRgb pixel = filtered(src);
+        const int gray = (qRed(pixel) + qGreen(pixel) + qBlue(pixel)) / 3;
+        row[x] = BYTE_MUL(ink.color, gray);
+    }
+#else
+    const auto mask = ink.mask;
     for (int x = 0; x < width; ++x, src += 4)
         row[x] = filtered(src);
     if (mask == QWindowsTextMask::GrayOutline) {
@@ -3241,11 +3287,12 @@ static void filterOutlineRow(QRgb *row, const uchar *src, int width, QRgb ink,
         for (int x = 0; x < width; ++x) {
             const QRgb pixel = row[x];
             const int gray = (qRed(pixel) + qGreen(pixel) + qBlue(pixel)) / 3;
-            row[x] = curve[gray] * 0x01010101u;
+            row[x] = ink.curve[gray] * 0x01010101u;
         }
     } else if (mask == QWindowsTextMask::Rgb || mask == QWindowsTextMask::Bgr) {
-        qt_prepareLcdMask(row, row, width, ink, mask, curve);
+        qt_prepareLcdMask(row, row, width, ink.color, mask, ink.curve);
     }
+#endif
 }
 
 // A Gaussian tap spans the adjacent pixel on each side. Keep coordinates
@@ -3258,12 +3305,12 @@ static QRect outlinePixels(const QRect &samples)
 }
 
 static QImage renderOutlineRun(const OutlineRun &run, OutlineMask *previous, bool replacing,
-                               QRgb color, QWindowsTextMask mask, const uchar *curve)
+                               const OutlineInk &ink)
 {
     const QRect rect = outlinePixels(run.ink);
     QRect patch = rect;
     QImage image;
-    if (previous && previous->ink == color && previous->mask == mask && !previous->glyphs.isEmpty()) {
+    if (previous && previous->ink == ink && !previous->glyphs.isEmpty()) {
         // Reuse a neighbouring line too, but only when the phase and the
         // translation of each shared glyph agree to a whole device pixel.
         const auto &old = previous->glyphs;
@@ -3299,7 +3346,11 @@ static QImage renderOutlineRun(const OutlineRun &run, OutlineMask *previous, boo
     }
     if (image.isNull()) {
         patch = rect;
+#ifdef Q_OS_MACOS
+        image = QImage(rect.size(), QImage::Format_ARGB32_Premultiplied);
+#else
         image = QImage(rect.size(), QImage::Format_ARGB32);
+#endif
         if (image.isNull())
             return {};
     }
@@ -3320,7 +3371,7 @@ static QImage renderOutlineRun(const OutlineRun &run, OutlineMask *previous, boo
     for (int y = 0; y < patch.height(); ++y) {
         qt_gray_areas_to_alpha(sum.constData() + y * width, row.data(), width);
         auto *dst = reinterpret_cast<QRgb *>(image.scanLine(y + patch.y() - rect.y()));
-        filterOutlineRow(dst + (patch.x() - rect.x()), row.data(), patch.width(), color, mask, curve);
+        filterOutlineRow(dst + (patch.x() - rect.x()), row.data(), patch.width(), ink);
     }
     return image;
 }
@@ -3333,15 +3384,25 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
     ensureRasterState();
     auto *s = state();
     auto *buffer = rasterBuffer();
-    static const auto preferred = windowsTextMask();
     const auto *clip = clipData();
-    if (preferred == QWindowsTextMask::Default || !s->flags.fast_text || !s->penData.alphaRGBBlit
-            || (clip && !clip->hasRectClip) || s->pen.style() != Qt::SolidLine || s->pen.isCosmetic()
+    if (!s->flags.fast_text || (clip && !clip->hasRectClip)
+            || s->pen.style() != Qt::SolidLine || s->pen.isCosmetic()
             || s->matrix.type() > QTransform::TxScale || s->matrix.m11() <= 0 || s->matrix.m22() <= 0
             || (buffer->format != QImage::Format_RGB32 && buffer->format != QImage::Format_ARGB32_Premultiplied))
         return false;
 
     if (s->pen.joinStyle() != Qt::SvgMiterJoin && s->pen.joinStyle() != Qt::RoundJoin)
+        return false;
+#ifdef Q_OS_MACOS
+    Q_UNUSED(noSubpixel);
+    const auto blend = qBlendFunctions[buffer->format][QImage::Format_ARGB32_Premultiplied];
+    if (!blend)
+        return false;
+    const OutlineInk ink{s->penData.solidColor.toArgb32()};
+    const uint transfer[] = { ink.color };
+#else
+    static const auto preferred = windowsTextMask();
+    if (preferred == QWindowsTextMask::Default || !s->penData.alphaRGBBlit)
         return false;
     auto mask = noSubpixel ? QWindowsTextMask::Neutral : preferred;
     // Match Skia's 48 px LCD cutoff on large round outlines. The effective
@@ -3351,6 +3412,10 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
             && em * em * s->matrix.m11() * s->matrix.m22() > 48 * 48)
         mask = QWindowsTextMask::GrayOutline;
     QScopedValueRollback<QWindowsTextMask> scope(currentMask, mask);
+    const OutlineInk ink{s->penData.solidColor.toArgb32(), mask, buffer->textOutlineCoverage};
+    const bool preblended = mask != QWindowsTextMask::Neutral;
+    const uint transfer[] = { uint(mask), preblended ? ink.color : 0u };
+#endif
     static thread_local QCache<QByteArray, OutlineMask> cache(16 * 1024 * 1024);
     // Integer device translations move a mask without changing its samples.
     const QPoint origin = qAbs(s->matrix.dx()) < 1e8 && qAbs(s->matrix.dy()) < 1e8
@@ -3359,27 +3424,31 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
     const quint64 fontId = outlineFontId(item.fontEngine);
     QByteArray slot;
     QByteArray key = outlineMaskKey(pos, item, local, s->pen, fontId, slot);
-    const bool preblended = mask != QWindowsTextMask::Neutral;
-    const QRgb ink = s->penData.solidColor.toArgb32();
-    if (!key.isEmpty()) {
-        const uint transfer[] = { uint(mask), preblended ? ink : 0u };
+    if (!key.isEmpty())
         slot.append(reinterpret_cast<const char *>(transfer), sizeof(transfer));
-    }
     static thread_local QByteArray lastSlot;
     auto *previous = key.isEmpty() ? nullptr : cache.object(slot);
     const auto *cached = previous && previous->layout == key ? previous : nullptr;
     OutlineRun run;
     bool prepared = false;
+#ifdef Q_OS_WIN
     QPainterPath path;
+#endif
     QRectF shape;
     if (cached) {
         shape = cached->shape.translated(origin);
     } else {
         prepared = !key.isEmpty() && prepareOutlineGlyphs(run, local * QTransform::fromScale(4, 1),
                                                          s->pen, pos, item, fontId);
-        if (!prepared)
+        QRectF control = run.shape;
+        if (!prepared) {
+#ifdef Q_OS_MACOS
+            return false;
+#else
             path = qt_textItemOutline(pos, item);
-        const QRectF control = prepared ? run.shape : path.controlPointRect();
+            control = path.controlPointRect();
+#endif
+        }
         const qreal limit = s->pen.joinStyle() == Qt::RoundJoin ? 1 : qMax(qreal(1), s->pen.miterLimit());
         const qreal pad = s->pen.widthF() * limit * 0.5;
         shape = s->matrix.mapRect(control.adjusted(-pad, -pad, pad, pad))
@@ -3399,13 +3468,18 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
         const QRect slice = rect.intersected(QRect(topLeft, image.size()));
         if (slice.isEmpty())
             return;
+        const QPoint offset = slice.topLeft() - topLeft;
+        const uchar *src = image.constScanLine(offset.y()) + offset.x() * 4;
+#ifdef Q_OS_MACOS
+        blend(buffer->scanLine(slice.y()) + slice.x() * 4, buffer->bytesPerLine(), src,
+              image.bytesPerLine(), slice.width(), slice.height(), 256);
+#else
         if (preblended) {
-            blitLcdMask(buffer, image, slice, topLeft, ink);
+            blitLcdMask(buffer, image, slice, topLeft, ink.color);
             return;
         }
-        const QPoint offset = slice.topLeft() - topLeft;
-        alphaPenBlt(image.constScanLine(offset.y()) + offset.x() * 4, image.bytesPerLine(), 32,
-                    slice.x(), slice.y(), slice.width(), slice.height(), true);
+        alphaPenBlt(src, image.bytesPerLine(), 32, slice.x(), slice.y(), slice.width(), slice.height(), true);
+#endif
     };
     // A caret repaint can consume a slice of an existing mask. Never use a
     // partially generated mask outside its original coverage.
@@ -3423,17 +3497,21 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
         const bool replacing = previous != nullptr;
         if (!previous && !lastSlot.isEmpty())
             previous = cache.object(lastSlot);
-        QImage image = renderOutlineRun(run, previous, replacing, ink, mask, buffer->textOutlineCoverage);
+        QImage image = renderOutlineRun(run, previous, replacing, ink);
         if (!image.isNull()) {
             blit(image, image.offset() + origin);
             const int cost = int(image.sizeInBytes()) + key.size() + 384
                     + run.glyphs.capacity() * sizeof(GlyphStamp);
             lastSlot = slot;
-            cache.insert(slot, new OutlineMask{key, run.glyphs, ink, mask, shape.translated(-origin),
+            cache.insert(slot, new OutlineMask{key, run.glyphs, ink, shape.translated(-origin),
                                                shape.translated(-origin).toAlignedRect(), image}, cost);
             return true;
         }
     }
+#ifdef Q_OS_MACOS
+    // Preserve Qt's native path for runs that cannot use the glyph cache.
+    return false;
+#else
     if (cached || prepared)
         path = qt_textItemOutline(pos, item);
     const QTransform matrix = s->matrix * QTransform::fromTranslate(1 - rect.x(), -rect.y())
@@ -3475,7 +3553,7 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
     for (int y = top; y < bottom; ++y) {
         const uchar *src = coverage.constScanLine(y);
         QRgb *row = reinterpret_cast<QRgb *>(image.scanLine(key.isEmpty() ? 0 : y - top));
-        filterOutlineRow(row, src, rect.width(), ink, mask, buffer->textOutlineCoverage);
+        filterOutlineRow(row, src, rect.width(), ink);
         if (key.isEmpty())
             blit(image, rect.topLeft() + QPoint(0, y));
     }
@@ -3483,13 +3561,16 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
         const QPoint start = rect.topLeft() + QPoint(0, top);
         blit(image, start);
         image.setOffset(start - origin);
-        cache.insert(slot, new OutlineMask{key, {}, ink, mask, shape.translated(-origin),
+        cache.insert(slot, new OutlineMask{key, {}, ink, shape.translated(-origin),
                                            rect.translated(-origin), image},
                      int(image.sizeInBytes()) + key.size() + 384);
     }
     return true;
+#endif
 }
+#endif
 
+#ifdef Q_OS_WIN
 extern "C" Q_GUI_EXPORT bool qt_pixpin_fillingLightInkCache()
 {
     return currentInkCache == &lightInkCache;

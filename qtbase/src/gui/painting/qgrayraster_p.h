@@ -73,6 +73,7 @@
 #endif
 
 
+#include <QtCore/qsystemdetection.h>
 #include <private/qrasterdefs_p.h>
 
   /*************************************************************************/
@@ -92,7 +93,7 @@
 #define MINIMUM_POOL_SIZE 8192
 #define QT_FT_RASTER_FLAG_DENSE 0x8
 
-#ifdef _WIN32
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
   /* Allow a 256 x 250 pixel glyph at four horizontal samples per pixel. */
   #define QT_GRAY_GLYPH_MAX_CELLS (256 * 1024)
   int qt_gray_glyph_areas(const QT_FT_Outline *outline, unsigned int *areas, int width, int height);

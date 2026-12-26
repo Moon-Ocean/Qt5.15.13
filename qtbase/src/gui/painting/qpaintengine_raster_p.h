@@ -216,6 +216,8 @@ public:
     HDC getDC() const;
     void releaseDC(HDC hdc) const;
     static bool clearTypeFontsEnabled();
+#endif
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
     bool drawTextOutline(const QPointF &pos, const QTextItemInt &item, bool noSubpixel);
 #endif
 

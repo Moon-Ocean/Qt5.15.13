@@ -182,7 +182,7 @@ typedef ptrdiff_t  QT_FT_PtrDist;
 
 #include <private/qrasterdefs_p.h>
 #include <private/qgrayraster_p.h>
-#if defined(_WIN32) && (defined(_M_X64) || defined(__SSE2__))
+#if (defined(Q_OS_WIN) || defined(Q_OS_MACOS)) && (defined(_M_X64) || defined(__SSE2__))
 #include <emmintrin.h>
 #endif
 
@@ -1730,7 +1730,7 @@ QT_FT_END_STMNT
   }
 
 
-#ifdef _WIN32
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
   /* Preserve the signed area of each sample. Only apply the non-zero
      winding rule after summing all glyphs that touch the sample. */
   int qt_gray_glyph_areas(const QT_FT_Outline *outline, unsigned int *areas, int width, int height)
@@ -1771,8 +1771,9 @@ QT_FT_END_STMNT
       _mm_storel_epi64((__m128i *)(alpha + i), _mm_packus_epi16(positive, zero));
     }
 #endif
+    /* Restore the sign before widening to TPos (64-bit long on macOS). */
     for (; i < count; ++i)
-      alpha[i] = (unsigned char)gray_coverage((TPos)areas[i], QT_FT_OUTLINE_NONE);
+      alpha[i] = (unsigned char)gray_coverage((int)areas[i], QT_FT_OUTLINE_NONE);
   }
 #endif
 

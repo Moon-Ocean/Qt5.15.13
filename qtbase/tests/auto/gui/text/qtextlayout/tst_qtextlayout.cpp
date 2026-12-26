@@ -38,6 +38,7 @@
 
 #include <private/qtextengine_p.h>
 #include <qtextlayout.h>
+#include <qpainter.h>
 
 #include <qdebug.h>
 
@@ -114,6 +115,9 @@ private slots:
     void boundingRectForUnsetLineWidth();
     void boundingRectForSetLineWidth();
     void glyphLessItems();
+#ifdef Q_OS_MACOS
+    void coreTextOutlineCache();
+#endif
     void justifyTrailingSpaces();
     void layoutWithCustomTabStops();
 
@@ -2003,6 +2007,59 @@ void tst_QTextLayout::lineWidthFromBOM()
 
     // Don't spin into an infinite loop
  }
+
+#ifdef Q_OS_MACOS
+void tst_QTextLayout::coreTextOutlineCache()
+{
+    // Arial exercises CoreText fallback for the CJK glyphs. Start with a
+    // clipped draw so that subsequent draws must reuse a complete mask.
+    QFont font(QStringLiteral("Arial"));
+    font.setPixelSize(32);
+    const auto render = [&](const QString &text, const QColor &ink, bool tiled) {
+        QTextLayout layout(text, font);
+        layout.beginLayout();
+        QTextLine line = layout.createLine();
+        line.setLineWidth(360);
+        layout.endLayout();
+        QTextLayout::FormatRange range;
+        range.start = 0;
+        range.length = text.size();
+        range.format.setForeground(Qt::NoBrush);
+        range.format.setTextOutline(QPen(ink, 4, Qt::SolidLine, Qt::FlatCap, Qt::RoundJoin));
+
+        QImage image(320, 80, QImage::Format_ARGB32_Premultiplied);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.setPen(Qt::NoPen);
+        const int step = tiled ? 13 : image.width();
+        for (int x = 0; x < image.width(); x += step) {
+            painter.setClipRect(x, 0, step, image.height());
+            line.draw(&painter, QPointF(8.25, 10.5), &range);
+        }
+        painter.end();
+        return image;
+    };
+
+    const QString text = QStringLiteral("A文字08");
+    const QImage first = render(text, Qt::white, true);
+    int partial = 0;
+    for (int y = 0; y < first.height(); ++y) {
+        for (int x = 0; x < first.width(); ++x) {
+            const QRgb pixel = first.pixel(x, y);
+            const int alpha = qAlpha(pixel);
+            if (alpha > 0 && alpha < 255) {
+                ++partial;
+                QCOMPARE(pixel, qRgba(alpha, alpha, alpha, alpha));
+            }
+        }
+    }
+    QVERIFY(partial > 0);
+    QCOMPARE(render(text, Qt::white, false), first);
+    QVERIFY(render(text, Qt::red, false) != first);
+    QVERIFY(render(QStringLiteral("A标注08"), Qt::white, false) != first);
+    QCOMPARE(render(text, Qt::white, false), first);
+}
+#endif
 
 void tst_QTextLayout::glyphLessItems()
 {

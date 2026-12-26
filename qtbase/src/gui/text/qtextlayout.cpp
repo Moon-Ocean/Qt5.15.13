@@ -60,8 +60,10 @@
 
 #include "qfontengine_p.h"
 #include <private/qpainter_p.h>
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 #include <private/qpaintengine_raster_p.h>
+#endif
+#ifdef Q_OS_WIN
 #include <QtCore/qscopedvaluerollback.h>
 #include <cmath>
 #endif
@@ -2723,14 +2725,21 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
                 gf.fontEngine->addOutlineToPath(pos.x(), pos.y(), gf.glyphs, dumpToPath, gf.flags);
         }
         if (format.penProperty(QTextFormat::TextOutline).style() != Qt::NoPen) {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 #ifdef Q_OS_WIN
             static const bool adaptive = qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical"
                     && qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto";
+#else
+            // CoreText uses grayscale outlines independently of DirectWrite settings.
+            constexpr bool adaptive = true;
+#endif
             const QPen outlinePen = format.textOutline();
             const bool adaptiveOutline = adaptive && p->pen().style() == Qt::NoPen
                     && outlinePen.brush().style() == Qt::SolidPattern && outlinePen.color().alpha() == 255
                     && p->compositionMode() == QPainter::CompositionMode_SourceOver
                     && p->paintEngine() && p->paintEngine()->type() == QPaintEngine::Raster;
+#endif
+#ifdef Q_OS_WIN
             QVarLengthArray<QFixedPoint> offsets;
             const QTransform device = p->deviceTransform();
             if (adaptiveOutline && device.type() <= QTransform::TxScale && device.m11() > 0
@@ -2760,13 +2769,15 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
                 p->setBrush(p->pen().brush());
 
             p->setPen(format.textOutline());
-#ifdef Q_OS_WIN
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
             // Match the text mask transfer only for the separate outline pass.
             // Filled paths, translucent pens and other painter operations keep normal coverage.
             if (adaptiveOutline) {
                 auto *engine = static_cast<QRasterPaintEngine *>(p->paintEngine());
+#ifdef Q_OS_WIN
                 QScopedValueRollback<const uchar *> scope(engine->rasterBuffer()->textOutlineCoverage,
                         QRasterBuffer::outlineCurve(outlinePen.color().rgb()));
+#endif
                 if (!engine->drawTextOutline(pos, gf, f.styleStrategy() & QFont::NoSubpixelAntialias))
                     p->drawPath(qt_textItemOutline(pos, gf));
             } else
