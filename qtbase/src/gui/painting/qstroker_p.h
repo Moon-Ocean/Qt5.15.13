@@ -203,7 +203,8 @@ public:
         MiterJoin,
         RoundJoin,
         RoundCap,
-        SvgMiterJoin
+        SvgMiterJoin,
+        RoundGlyphJoin
     };
 
     QStroker();
@@ -222,6 +223,7 @@ public:
 
     void setJoinStyle(Qt::PenJoinStyle style) { m_joinStyle = joinModeForJoin(style); }
     Qt::PenJoinStyle joinStyle() const { return joinForJoinMode(m_joinStyle); }
+    void setRoundGlyphJoin() { m_joinStyle = RoundGlyphJoin; }
     LineJoinMode joinStyleMode() const { return m_joinStyle; }
 
     void setMiterLimit(qfixed length) { m_miterLimit = length; }

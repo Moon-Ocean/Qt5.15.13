@@ -3074,7 +3074,7 @@ static QVector<uint> rasterizeGlyphAreas(QT_FT_Outline *outline, const QRect &bo
 {
     const int w = bounds.width(), h = bounds.height();
     if (!outline || !outline->n_points || outline->n_points > 8192 || bounds.isEmpty()
-            || qint64(w + 1) * h > 65536)
+            || qint64(w + 1) * h > QT_GRAY_GLYPH_MAX_CELLS)
         return {};
     for (int j = 0; j < outline->n_points; ++j) {
         outline->points[j].x -= bounds.x() * 64;
@@ -3094,13 +3094,40 @@ struct OutlineRun
     QRect ink;
 };
 
+// Bound the distance to the chord in device pixels with Wang's formula.
+// The generic flattener measures the length of short curves, which can
+// subdivide a tiny round join hundreds of times at LCD sample density.
+static void roundGlyphCubic(qfixed c1x, qfixed c1y, qfixed c2x, qfixed c2y,
+                            qfixed ex, qfixed ey, void *data)
+{
+    auto *mapper = static_cast<QOutlineMapper *>(data);
+    const QPointF a = mapper->m_elements.last();
+    const QPointF b(qt_fixed_to_real(c1x), qt_fixed_to_real(c1y));
+    const QPointF c(qt_fixed_to_real(c2x), qt_fixed_to_real(c2y));
+    const QPointF d(qt_fixed_to_real(ex), qt_fixed_to_real(ey));
+    const auto lengthSquared = [mapper](QPointF v) {
+        // The extra four horizontal samples share one device pixel.
+        const qreal x = v.x() * (mapper->m_transform.m11() * 0.25);
+        const qreal y = v.y() * mapper->m_transform.m22();
+        return x * x + y * y;
+    };
+    const qreal m = qMax(lengthSquared(a - 2 * b + c), lengthSquared(b - 2 * c + d));
+    constexpr qreal precision = 32; // Target 1/32 pixel maximum chord error.
+    const int segments = qCeil(qMin(qreal(512), qSqrt(0.75 * precision * qSqrt(m))));
+    for (int i = 1; i < segments; ++i) {
+        const qreal t = qreal(i) / segments;
+        const qreal u = 1 - t;
+        mapper->lineTo((u * u * u) * a + (3 * u * u * t) * b + (3 * u * t * t) * c + (t * t * t) * d);
+    }
+    mapper->lineTo(d);
+}
+
 static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, const QPen &pen,
                                  const QPointF &pos, const QTextItemInt &item, quint64 fontId)
 {
     const auto &g = item.glyphs;
-    // Keep round joins in the original coordinate space. Their curve
-    // subdivisions can change noticeably when stroking at the origin.
-    if (pen.joinStyle() != Qt::SvgMiterJoin || item.flags || g.numGlyphs < 4 || g.numGlyphs > 2048
+    const bool round = pen.joinStyle() == Qt::RoundJoin;
+    if (item.flags || (!round && g.numGlyphs < 4) || g.numGlyphs > 2048
             || qAbs(matrix.dx()) > 1e8 || qAbs(matrix.dy()) > 1e8
             || pen.widthF() * qMin(matrix.m11(), matrix.m22()) <= 1)
         return false;
@@ -3129,12 +3156,15 @@ static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, cons
     const int prefix = key.size();
     QStroker stroker;
     stroker.setStrokeWidth(pen.widthF());
-    stroker.setJoinStyle(pen.joinStyle());
+    if (round)
+        stroker.setRoundGlyphJoin();
+    else
+        stroker.setJoinStyle(pen.joinStyle());
     stroker.setCapStyle(pen.capStyle());
     stroker.setMiterLimit(pen.miterLimit());
     stroker.setMoveToHook(qt_ft_outline_move_to);
     stroker.setLineToHook(qt_ft_outline_line_to);
-    stroker.setCubicToHook(qt_ft_outline_cubic_to);
+    stroker.setCubicToHook(round ? roundGlyphCubic : qt_ft_outline_cubic_to);
     QOutlineMapper mapper;
     mapper.m_clip_rect = QRect(-QT_RASTER_COORD_LIMIT, -QT_RASTER_COORD_LIMIT,
                                QT_RASTER_COORD_LIMIT * 2, QT_RASTER_COORD_LIMIT * 2);
@@ -3206,8 +3236,16 @@ static void filterOutlineRow(QRgb *row, const uchar *src, int width, QRgb ink,
     };
     for (int x = 0; x < width; ++x, src += 4)
         row[x] = filtered(src);
-    if (mask == QWindowsTextMask::Rgb || mask == QWindowsTextMask::Bgr)
+    if (mask == QWindowsTextMask::GrayOutline) {
+        // SkScalerContext's A8-from-LCD path averages before applying gamma.
+        for (int x = 0; x < width; ++x) {
+            const QRgb pixel = row[x];
+            const int gray = (qRed(pixel) + qGreen(pixel) + qBlue(pixel)) / 3;
+            row[x] = curve[gray] * 0x01010101u;
+        }
+    } else if (mask == QWindowsTextMask::Rgb || mask == QWindowsTextMask::Bgr) {
         qt_prepareLcdMask(row, row, width, ink, mask, curve);
+    }
 }
 
 // A Gaussian tap spans the adjacent pixel on each side. Keep coordinates
@@ -3305,7 +3343,13 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
 
     if (s->pen.joinStyle() != Qt::SvgMiterJoin && s->pen.joinStyle() != Qt::RoundJoin)
         return false;
-    const auto mask = noSubpixel ? QWindowsTextMask::Neutral : preferred;
+    auto mask = noSubpixel ? QWindowsTextMask::Neutral : preferred;
+    // Match Skia's 48 px LCD cutoff on large round outlines. The effective
+    // em area accounts for the canvas zoom and the annotation scale.
+    const qreal em = item.fontEngine->fontDef.pixelSize;
+    if (s->pen.joinStyle() == Qt::RoundJoin && buffer->textOutlineCoverage
+            && em * em * s->matrix.m11() * s->matrix.m22() > 48 * 48)
+        mask = QWindowsTextMask::GrayOutline;
     QScopedValueRollback<QWindowsTextMask> scope(currentMask, mask);
     static thread_local QCache<QByteArray, OutlineMask> cache(16 * 1024 * 1024);
     // Integer device translations move a mask without changing its samples.
@@ -3315,10 +3359,10 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
     const quint64 fontId = outlineFontId(item.fontEngine);
     QByteArray slot;
     QByteArray key = outlineMaskKey(pos, item, local, s->pen, fontId, slot);
-    const bool lcd = mask == QWindowsTextMask::Rgb || mask == QWindowsTextMask::Bgr;
+    const bool preblended = mask != QWindowsTextMask::Neutral;
     const QRgb ink = s->penData.solidColor.toArgb32();
     if (!key.isEmpty()) {
-        const uint transfer[] = { uint(mask), lcd ? ink : 0u };
+        const uint transfer[] = { uint(mask), preblended ? ink : 0u };
         slot.append(reinterpret_cast<const char *>(transfer), sizeof(transfer));
     }
     static thread_local QByteArray lastSlot;
@@ -3355,7 +3399,7 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
         const QRect slice = rect.intersected(QRect(topLeft, image.size()));
         if (slice.isEmpty())
             return;
-        if (lcd) {
+        if (preblended) {
             blitLcdMask(buffer, image, slice, topLeft, ink);
             return;
         }
@@ -3410,7 +3454,7 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
         maskPainter.end();
     }
 
-    // The miter limit is a conservative bound. Skip transparent rows above
+    // The control bounds are conservative. Skip transparent rows above
     // and below the actual stroke for filtering, caching and compositing.
     const auto emptyRow = [&](int y) {
         const uchar *row = coverage.constScanLine(y);

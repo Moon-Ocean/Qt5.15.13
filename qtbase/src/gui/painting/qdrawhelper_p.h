@@ -89,7 +89,7 @@ static const uint GMASK = 0x0000ff00;
 static const uint BMASK = 0x000000ff;
 
 #ifdef Q_OS_WIN
-enum class QWindowsTextMask { Default, Neutral, Rgb, Bgr };
+enum class QWindowsTextMask { Default, Neutral, Rgb, Bgr, GrayOutline };
 QWindowsTextMask qt_windowsTextMask();
 void qt_prepareLcdMask(QRgb *dst, const QRgb *src, int count, QRgb color, QWindowsTextMask order,
                        const uchar *outlineCurve);

@@ -182,6 +182,9 @@ typedef ptrdiff_t  QT_FT_PtrDist;
 
 #include <private/qrasterdefs_p.h>
 #include <private/qgrayraster_p.h>
+#if defined(_WIN32) && (defined(_M_X64) || defined(__SSE2__))
+#include <emmintrin.h>
+#endif
 
 #include <qcompilerdetection.h>
 
@@ -1735,7 +1738,7 @@ QT_FT_END_STMNT
     TWorker state;
     PWorker worker = &state;
     int error;
-    if (width <= 0 || height <= 0 || width >= 65536 || height > 65536 / (width + 1))
+    if (width <= 0 || height <= 0 || width >= 65536 || height > QT_GRAY_GLYPH_MAX_CELLS / (width + 1))
       return 0;
     ras.outline = *outline;
     ras.min_ex = ras.min_ey = 0;
@@ -1754,8 +1757,21 @@ QT_FT_END_STMNT
 
   void qt_gray_areas_to_alpha(const unsigned int *areas, unsigned char *alpha, int count)
   {
-    int i;
-    for (i = 0; i < count; ++i)
+    int i = 0;
+#if defined(_M_X64) || defined(__SSE2__)
+    /* Non-zero winding: shift signed areas before taking the absolute
+       value. Saturating negation also covers a packed value of -32768. */
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 8 <= count; i += 8) {
+      const __m128i lo = _mm_loadu_si128((const __m128i *)(areas + i));
+      const __m128i hi = _mm_loadu_si128((const __m128i *)(areas + i + 4));
+      const __m128i v = _mm_packs_epi32(_mm_srai_epi32(lo, PIXEL_BITS * 2 + 1 - 8),
+                                        _mm_srai_epi32(hi, PIXEL_BITS * 2 + 1 - 8));
+      const __m128i positive = _mm_max_epi16(v, _mm_subs_epi16(zero, v));
+      _mm_storel_epi64((__m128i *)(alpha + i), _mm_packus_epi16(positive, zero));
+    }
+#endif
+    for (; i < count; ++i)
       alpha[i] = (unsigned char)gray_coverage((TPos)areas[i], QT_FT_OUTLINE_NONE);
   }
 #endif

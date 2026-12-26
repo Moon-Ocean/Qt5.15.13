@@ -455,6 +455,46 @@ void QStroker::joinPoints(qfixed focal_x, qfixed focal_y, const QLineF &nextLine
 #endif
     QLineF prevLine(qt_fixed_to_real(m_back2X), qt_fixed_to_real(m_back2Y),
                     qt_fixed_to_real(m_back1X), qt_fixed_to_real(m_back1Y));
+    if (join == RoundGlyphJoin) {
+        // As in Skia's RoundJoiner, use the offset normals directly. Only
+        // the outside of a turn needs an arc. On the inside go through the
+        // pivot even for short segments hidden by a thick stroke.
+        const QPointF center(qt_fixed_to_real(focal_x), qt_fixed_to_real(focal_y));
+        const QPointF a = prevLine.p2() - center;
+        const QPointF b = nextLine.p1() - center;
+        const qreal cross = a.x() * b.y() - a.y() * b.x();
+        const qreal dot = QPointF::dotProduct(a, b);
+        if (cross < 0) {
+            emitLineTo(focal_x, focal_y);
+            emitLineTo(qt_real_to_fixed(nextLine.x1()), qt_real_to_fixed(nextLine.y1()));
+            return;
+        }
+
+        // Split obtuse turns at the bisector. For arcs up to 90 degrees,
+        // cubic control points are offset by 4/3 * tan(angle / 4).
+        const qreal radius = qt_fixed_to_real(m_strokeWidth) * 0.5;
+        const auto arc = [&](QPointF u, QPointF v) {
+            const qreal step = u.x() * v.y() - u.y() * v.x();
+            const qreal sum = radius * radius + QPointF::dotProduct(u, v);
+            const qreal k = (4.0 / 3.0) * step / (sum + radius * qSqrt(2 * sum));
+            const QPointF c1 = center + u + QPointF(-u.y(), u.x()) * k;
+            const QPointF c2 = center + v + QPointF(v.y(), -v.x()) * k;
+            const QPointF end = center + v;
+            emitCubicTo(qt_real_to_fixed(c1.x()), qt_real_to_fixed(c1.y()),
+                        qt_real_to_fixed(c2.x()), qt_real_to_fixed(c2.y()),
+                        qt_real_to_fixed(end.x()), qt_real_to_fixed(end.y()));
+        };
+        if (dot < 0) {
+            const QPointF bisector(b.y() - a.y(), a.x() - b.x());
+            const QPointF mid = bisector * (radius / qSqrt(QPointF::dotProduct(bisector, bisector)));
+            arc(a, mid);
+            arc(mid, b);
+        } else {
+            arc(a, b);
+        }
+        return;
+    }
+
     QPointF isect;
     QLineF::IntersectionType type = prevLine.intersects(nextLine, &isect);
 
