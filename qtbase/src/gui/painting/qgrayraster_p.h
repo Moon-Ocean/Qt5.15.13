@@ -92,6 +92,11 @@
 #define MINIMUM_POOL_SIZE 8192
 #define QT_FT_RASTER_FLAG_DENSE 0x8
 
+#ifdef _WIN32
+  int qt_gray_glyph_areas(const QT_FT_Outline *outline, unsigned int *areas, int width, int height);
+  void qt_gray_areas_to_alpha(const unsigned int *areas, unsigned char *alpha, int count);
+#endif
+
   QT_FT_EXPORT_VAR( const QT_FT_Raster_Funcs )  qt_ft_grays_raster;
 
 

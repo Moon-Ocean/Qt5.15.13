@@ -1231,11 +1231,8 @@ QT_FT_END_STMNT
   }
 
 
-  static void
-  gray_hline( RAS_ARG_ TCoord  x,
-                       TCoord  y,
-                       TPos    area,
-                       int     acount )
+  static int
+  gray_coverage( TPos area, int flags )
   {
     int coverage;
 
@@ -1250,7 +1247,7 @@ QT_FT_END_STMNT
     if ( coverage < 0 )
       coverage = -coverage;
 
-    if ( ras.outline.flags & QT_FT_OUTLINE_EVEN_ODD_FILL )
+    if ( flags & QT_FT_OUTLINE_EVEN_ODD_FILL )
     {
       coverage &= 511;
 
@@ -1266,6 +1263,16 @@ QT_FT_END_STMNT
         coverage = 255;
     }
 
+    return coverage;
+  }
+
+  static void
+  gray_hline( RAS_ARG_ TCoord  x,
+                       TCoord  y,
+                       TPos    area,
+                       int     acount )
+  {
+    int coverage = gray_coverage( area, ras.outline.flags );
     y += (TCoord)ras.min_ey;
     x += (TCoord)ras.min_ex;
 
@@ -1698,7 +1705,7 @@ QT_FT_END_STMNT
      indexing avoids repeated sorted-list scans. Keep the same coverage
      calculation and span merging as gray_sweep. */
   static void
-  gray_sweep_dense( RAS_ARG )
+  gray_sweep_dense( RAS_ARG_ unsigned int* areas )
   {
     TPos y;
     for ( y = 0; y < ras.count_ey; ++y )
@@ -1711,12 +1718,47 @@ QT_FT_END_STMNT
         TArea area;
         cover += row[x + 1].cover;
         area = cover * (ONE_PIXEL * 2) - row[x + 1].area;
-        if ( area )
+        if ( areas )
+          *areas++ = (unsigned int)area;
+        else if ( area )
           gray_hline( RAS_VAR_ x, y, area, 1 );
       }
     }
   }
 
+
+#ifdef _WIN32
+  /* Preserve the signed area of each sample. Only apply the non-zero
+     winding rule after summing all glyphs that touch the sample. */
+  int qt_gray_glyph_areas(const QT_FT_Outline *outline, unsigned int *areas, int width, int height)
+  {
+    TWorker state;
+    PWorker worker = &state;
+    int error;
+    if (width <= 0 || height <= 0 || width >= 65536 || height > 65536 / (width + 1))
+      return 0;
+    ras.outline = *outline;
+    ras.min_ex = ras.min_ey = 0;
+    ras.max_ex = ras.count_ex = width;
+    ras.max_ey = ras.count_ey = height;
+    ras.invalid = 1;
+    ras.dense = (TDenseCell *)calloc((width + 1) * height, sizeof(TDenseCell));
+    if (!ras.dense)
+      return 0;
+    error = gray_convert_glyph_inner(worker);
+    if (!error)
+      gray_sweep_dense(worker, areas);
+    free(ras.dense);
+    return !error;
+  }
+
+  void qt_gray_areas_to_alpha(const unsigned int *areas, unsigned char *alpha, int count)
+  {
+    int i;
+    for (i = 0; i < count; ++i)
+      alpha[i] = (unsigned char)gray_coverage((TPos)areas[i], QT_FT_OUTLINE_NONE);
+  }
+#endif
 
   static int
   gray_convert_glyph( RAS_ARG_ int dense )
@@ -1774,7 +1816,7 @@ QT_FT_END_STMNT
             error = gray_convert_glyph_inner( RAS_VAR );
             if ( error )
               break;
-            gray_sweep_dense( RAS_VAR );
+            gray_sweep_dense( RAS_VAR_ NULL );
           }
           free( ras.dense );
           ras.dense = NULL;

@@ -6357,6 +6357,81 @@ const uchar *QRasterBuffer::outlineCurve(QRgb color)
     // A vector outline has one coverage sample per pixel, unlike LCD glyphs.
     return windowsTextCoverage().forChannel(qGray(color), true);
 }
+
+// As in SkScalerContext's pre-blend, apply the ink curves once per mask.
+// The spare byte stores the original achromatic coverage for ARGB surfaces.
+void qt_prepareLcdMask(QRgb *dst, const QRgb *src, int count, QRgb color, QWindowsTextMask order,
+                       const uchar *outlineCurve)
+{
+    const auto &curves = windowsTextCoverage();
+    const uchar *r = curves.forChannel(qRed(color));
+    const uchar *g = curves.forChannel(qGreen(color), true);
+    const uchar *b = curves.forChannel(qBlue(color));
+    const bool reverse = order == QWindowsTextMask::Bgr;
+    for (int i = 0; i < count; ++i) {
+        const QRgb raw = src[i];
+        const int gray = outlineCurve ? outlineCurve[(qRed(raw) + qGreen(raw) + qBlue(raw)) / 3]
+                                      : qRgbAvg(raw);
+        dst[i] = qRgba(r[reverse ? qBlue(raw) : qRed(raw)], g[qGreen(raw)],
+                       b[reverse ? qRed(raw) : qBlue(raw)], gray);
+    }
+}
+
+// Skia's opaque LCD row blitter, adapted for Qt's 8-bit coverages and
+// rgbBlend rounding. Only use independent channels over opaque pixels.
+void qt_blitLcdMask(uchar *dst, int stride, const QImage &mask, const QRect &source, QRgb color)
+{
+    const int width = source.width();
+    const uchar *bits = mask.constScanLine(source.y()) + 4 * source.x();
+#if defined(QT_COMPILER_SUPPORTS_AVX2)
+    if (width >= 8 && qCpuHasFeature(ArchHaswell)) {
+        extern void qt_blitLcdMask_avx2(uchar *, int, const uchar *, int, int, int, QRgb);
+        qt_blitLcdMask_avx2(dst, stride, bits, mask.bytesPerLine(), width, source.height(), color);
+        return;
+    }
+#endif
+#if defined(__SSE2__)
+    const auto zero = _mm_setzero_si128();
+    const auto ink = _mm_unpacklo_epi8(_mm_set1_epi32(color), zero);
+    const auto mix = [=](__m128i d, __m128i a) {
+        // d*255 + (ink-d)*a fits in an unsigned word (modulo 2^16).
+        const auto delta = _mm_mullo_epi16(_mm_sub_epi16(ink, d), a);
+        const auto sum = _mm_add_epi16(_mm_sub_epi16(_mm_slli_epi16(d, 8), d), delta);
+        return _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(sum, _mm_srli_epi16(sum, 8)),
+                                            _mm_set1_epi16(128)), 8);
+    };
+#endif
+    for (int y = 0; y < source.height(); ++y) {
+        auto *row = reinterpret_cast<QRgb *>(dst);
+        const auto *src = reinterpret_cast<const QRgb *>(bits);
+        int x = 0;
+        while (x < width) {
+#if defined(__SSE2__)
+            if (x + 4 <= width) {
+                const auto d = _mm_loadu_si128(reinterpret_cast<const __m128i *>(row + x));
+                const auto opaque = _mm_cmpeq_epi8(d, _mm_set1_epi8(-1));
+                if ((_mm_movemask_epi8(opaque) & 0x8888) == 0x8888) {
+                    const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + x));
+                    const auto lo = mix(_mm_unpacklo_epi8(d, zero), _mm_unpacklo_epi8(a, zero));
+                    const auto hi = mix(_mm_unpackhi_epi8(d, zero), _mm_unpackhi_epi8(a, zero));
+                    _mm_storeu_si128(reinterpret_cast<__m128i *>(row + x), _mm_packus_epi16(lo, hi));
+                    x += 4;
+                    continue;
+                }
+            }
+#endif
+            if (qAlpha(row[x]) == 255)
+                row[x] = rgbBlend(row[x], color, src[x]);
+            else
+                blend_pixel(row[x], color, qAlpha(src[x]));
+            ++x;
+        }
+        if (y + 1 < source.height()) {
+            bits += mask.bytesPerLine();
+            dst += stride;
+        }
+    }
+}
 #endif
 
 static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,

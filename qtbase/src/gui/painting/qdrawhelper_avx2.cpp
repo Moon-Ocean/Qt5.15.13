@@ -75,6 +75,59 @@ BYTE_MUL_AVX2(__m256i &pixelVector, __m256i alphaChannel, __m256i colorMask, __m
     pixelVector = _mm256_or_si256(pixelVectorAG, pixelVectorRB);
 }
 
+#ifdef Q_OS_WIN
+static Q_ALWAYS_INLINE __m256i Q_DECL_VECTORCALL mixLcd(__m256i ink, __m256i dst, __m256i alpha)
+{
+    const auto inverse = _mm256_xor_si256(alpha, _mm256_set1_epi16(255));
+    const auto sum = _mm256_add_epi16(_mm256_mullo_epi16(ink, alpha), _mm256_mullo_epi16(dst, inverse));
+    const auto rounded = _mm256_add_epi16(_mm256_add_epi16(sum, _mm256_srli_epi16(sum, 8)),
+                                          _mm256_set1_epi16(128));
+    return _mm256_srli_epi16(rounded, 8);
+}
+
+void qt_blitLcdMask_avx2(uchar *dst, int stride, const uchar *bits, int bpl,
+                         int width, int height, QRgb color)
+{
+    const auto zero = _mm256_setzero_si256();
+    const auto ink = _mm256_unpacklo_epi8(_mm256_set1_epi32(color), zero);
+    const auto alpha = _mm256_set1_epi32(0xff000000);
+    const auto tail = _mm256_cmpgt_epi32(_mm256_set1_epi32(width & 7),
+                                         _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+    for (int y = 0; y < height; ++y) {
+        auto *row = reinterpret_cast<QRgb *>(dst + qsizetype(y) * stride);
+        const auto *src = reinterpret_cast<const QRgb *>(bits + qsizetype(y) * bpl);
+        for (int x = 0; x < width; x += 8) {
+            const bool last = x + 8 > width;
+            const auto d = last ? _mm256_maskload_epi32(reinterpret_cast<const int *>(row + x), tail)
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x));
+            const auto a = last ? _mm256_maskload_epi32(reinterpret_cast<const int *>(src + x), tail)
+                                : _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + x));
+            const auto lo = mixLcd(ink, _mm256_unpacklo_epi8(d, zero), _mm256_unpacklo_epi8(a, zero));
+            const auto hi = mixLcd(ink, _mm256_unpackhi_epi8(d, zero), _mm256_unpackhi_epi8(a, zero));
+            auto result = _mm256_packus_epi16(lo, hi);
+            // For translucent targets Qt rounds the two terms separately.
+            if (!_mm256_testc_si256(d, last ? _mm256_and_si256(alpha, tail) : alpha)) {
+                const auto gray = _mm256_shuffle_epi8(a, _mm256_setr_epi8(
+                        3, -1, 3, -1, 7, -1, 7, -1, 11, -1, 11, -1, 15, -1, 15, -1,
+                        3, -1, 3, -1, 7, -1, 7, -1, 11, -1, 11, -1, 15, -1, 15, -1));
+                auto foreground = _mm256_set1_epi32(color);
+                auto background = d;
+                const auto max = _mm256_set1_epi16(255);
+                const auto half = _mm256_set1_epi16(128);
+                BYTE_MUL_AVX2(foreground, gray, max, half);
+                BYTE_MUL_AVX2(background, _mm256_sub_epi16(max, gray), max, half);
+                const auto opaque = _mm256_cmpeq_epi32(_mm256_and_si256(d, alpha), alpha);
+                result = _mm256_blendv_epi8(_mm256_add_epi8(foreground, background), result, opaque);
+            }
+            if (last)
+                _mm256_maskstore_epi32(reinterpret_cast<int *>(row + x), tail, result);
+            else
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(row + x), result);
+        }
+    }
+}
+#endif
+
 inline static void Q_DECL_VECTORCALL
 BYTE_MUL_RGB64_AVX2(__m256i &pixelVector, __m256i alphaChannel, __m256i colorMask, __m256i half)
 {

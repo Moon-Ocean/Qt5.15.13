@@ -975,6 +975,10 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                            boundingRect);
         }
 
+        // Report the bearings from this analysis so the CPU mask cache
+        // doesn't have to query DirectWrite a second time for the bounds.
+        if (m_adaptiveSmoothing && image.format() == QImage::Format_RGB32)
+            image.setOffset(boundingRect.topLeft());
         return image;
     } else {
         qErrnoWarning(hr, "%s: CreateGlyphRunAnalysis failed", __FUNCTION__);
@@ -1069,6 +1073,7 @@ QT_WARNING_POP
     m_subPixelPositionCount = 4;
     QVariantMap features;
     features.insert(QStringLiteral("rawTextCoverage"), true);
+    features.insert(QStringLiteral("positionedTextCoverage"), true);
     // Use design advances and legacy kerning only for unstretched faces.
     // Repeat for resized clones, whose design-to-pixel scale is different.
     if (m_unitsPerEm > 0 && fontDef.pixelSize > 0 && fontDef.pixelSize <= m_unitsPerEm

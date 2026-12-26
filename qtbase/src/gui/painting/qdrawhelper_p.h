@@ -91,6 +91,9 @@ static const uint BMASK = 0x000000ff;
 #ifdef Q_OS_WIN
 enum class QWindowsTextMask { Default, Neutral, Rgb, Bgr };
 QWindowsTextMask qt_windowsTextMask();
+void qt_prepareLcdMask(QRgb *dst, const QRgb *src, int count, QRgb color, QWindowsTextMask order,
+                       const uchar *outlineCurve);
+void qt_blitLcdMask(uchar *dst, int stride, const QImage &mask, const QRect &source, QRgb color);
 #endif
 
 /*******************************************************************************
