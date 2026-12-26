@@ -282,6 +282,12 @@ QT_FT_END_STMNT
   } TCell;
 
 
+  typedef struct
+  {
+    TArea  area;
+    int    cover;
+  } TDenseCell;
+
   typedef struct  TWorker_
   {
     TCoord  ex, ey;
@@ -293,6 +299,7 @@ QT_FT_END_STMNT
     int     cover;
     int     invalid;
 
+    TDenseCell* dense;
     PCell   cells;
     QT_FT_PtrDist     max_cells;
     QT_FT_PtrDist     num_cells;
@@ -455,7 +462,16 @@ QT_FT_END_STMNT
   {
     if ( ras.area | ras.cover )
     {
-      PCell  cell = gray_find_cell( RAS_VAR );
+      PCell  cell;
+      if ( ras.dense )
+      {
+        /* Column zero collects the winding contribution left of the clip. */
+        TDenseCell* dst = ras.dense + ras.ey * (ras.count_ex + 1) + (ras.ex + 1);
+        dst->area += ras.area;
+        dst->cover += ras.cover;
+        return;
+      }
+      cell = gray_find_cell( RAS_VAR );
 
 
       cell->area  += ras.area;
@@ -1678,8 +1694,32 @@ QT_FT_END_STMNT
   }
 
 
+  /* Wide LCD outlines put thousands of edges on one scanline. Direct
+     indexing avoids repeated sorted-list scans. Keep the same coverage
+     calculation and span merging as gray_sweep. */
+  static void
+  gray_sweep_dense( RAS_ARG )
+  {
+    TPos y;
+    for ( y = 0; y < ras.count_ey; ++y )
+    {
+      const TDenseCell* row = ras.dense + y * (ras.count_ex + 1);
+      TCoord cover = row[0].cover;
+      TPos x;
+      for ( x = 0; x < ras.count_ex; ++x )
+      {
+        TArea area;
+        cover += row[x + 1].cover;
+        area = cover * (ONE_PIXEL * 2) - row[x + 1].area;
+        if ( area )
+          gray_hline( RAS_VAR_ x, y, area, 1 );
+      }
+    }
+  }
+
+
   static int
-  gray_convert_glyph( RAS_ARG )
+  gray_convert_glyph( RAS_ARG_ int dense )
   {
     TBand            bands[40];
     TBand* volatile  band;
@@ -1708,6 +1748,42 @@ QT_FT_END_STMNT
 
     ras.count_ex = ras.max_ex - ras.min_ex;
     ras.count_ey = ras.max_ey - ras.min_ey;
+
+    ras.dense = NULL;
+    if ( dense && ras.count_ex > 0 && ras.count_ey > 0 )
+    {
+      /* Limit the scratch buffer to 8 MiB on Windows. Large masks use
+         several horizontal bands rather than reverting to linked lists. */
+      const TPos rows = 1048576L / (ras.count_ex + 1);
+      const TPos height = rows < ras.count_ey ? rows : ras.count_ey;
+      if ( height > 0 )
+      {
+        const TPos stride = ras.count_ex + 1;
+        ras.dense = (TDenseCell*)malloc( stride * height * sizeof(TDenseCell) );
+        if ( ras.dense )
+        {
+          int error = 0;
+          for ( ; ras.min_ey < ras.max_ey; ras.min_ey += ras.count_ey )
+          {
+            ras.count_ey = ras.max_ey - ras.min_ey;
+            if ( ras.count_ey > height )
+              ras.count_ey = height;
+
+            QT_FT_MEM_SET( ras.dense, 0, stride * ras.count_ey * sizeof(TDenseCell) );
+            ras.invalid = 1;
+            error = gray_convert_glyph_inner( RAS_VAR );
+            if ( error )
+              break;
+            gray_sweep_dense( RAS_VAR );
+          }
+          free( ras.dense );
+          ras.dense = NULL;
+          if ( error )
+            return error;
+          goto FlushSpans;
+        }
+      }
+    }
 
     /* set up vertical bands */
     num_bands = (int)( ( ras.max_ey - ras.min_ey ) / ras.band_size );
@@ -1810,6 +1886,7 @@ QT_FT_END_STMNT
       }
     }
 
+  FlushSpans:
     if ( ras.render_span && ras.num_gray_spans > ras.skip_spans )
     {
         skip = ras.skip_spans > 0 ? ras.skip_spans : 0;
@@ -1922,7 +1999,7 @@ QT_FT_END_STMNT
       ras.render_span_data = params->user;
     }
 
-    return gray_convert_glyph( worker );
+    return gray_convert_glyph( worker, params->flags & QT_FT_RASTER_FLAG_DENSE );
   }
 
 

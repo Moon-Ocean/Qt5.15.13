@@ -90,6 +90,7 @@
 /* Minimum buffer size for raster object, that accounts
    for TWorker and TCell sizes.*/
 #define MINIMUM_POOL_SIZE 8192
+#define QT_FT_RASTER_FLAG_DENSE 0x8
 
   QT_FT_EXPORT_VAR( const QT_FT_Raster_Funcs )  qt_ft_grays_raster;
 

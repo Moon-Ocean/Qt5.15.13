@@ -454,6 +454,7 @@ public:
     QImage colorizeBitmap(const QImage &image, const QColor &color);
 #ifdef Q_OS_WIN
     const uchar *textOutlineCoverage = nullptr;
+    bool textOutlineMask = false;
     static const uchar *outlineCurve(QRgb color);
 #endif
 

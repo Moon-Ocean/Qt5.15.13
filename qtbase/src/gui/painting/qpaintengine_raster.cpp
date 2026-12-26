@@ -51,6 +51,10 @@
 #include <qbitmap.h>
 #include <qmath.h>
 #include <qrandom.h>
+#ifdef Q_OS_WIN
+#include <QtCore/qcache.h>
+#include <private/qvectorpath_p.h>
+#endif
 
 //   #include <private/qdatabuffer_p.h>
 //   #include <private/qpainter_p.h>
@@ -2906,6 +2910,34 @@ static QWindowsTextMask windowsTextMask()
     return QWindowsTextMask::Neutral;
 }
 
+// Cache only the uncoloured LCD mask. The exact path and device-space
+// transform include shaping, font fallback, subpixel offsets and clipping.
+// The foreground, background and RGB order are applied separately on each blit.
+static QByteArray outlineMaskKey(const QPainterPath &path, const QTransform &matrix,
+                                 const QPen &pen, const QSize &size)
+{
+    constexpr int entryLimit = 2 * 1024 * 1024;
+    constexpr int elementSize = 2 * sizeof(qreal) + sizeof(QPainterPath::ElementType);
+    const qint64 cost = qint64(size.width()) * size.height() * 4
+            + qint64(path.elementCount()) * elementSize;
+    if (cost > entryLimit || path.isEmpty())
+        return {};
+
+    const auto &data = qtVectorPathForPath(path);
+    if (!data.elements())
+        return {};
+    const qreal header[] = { matrix.m11(), matrix.m22(), matrix.dx(), matrix.dy(),
+                             pen.widthF(), pen.miterLimit(), qreal(pen.joinStyle()), qreal(pen.capStyle()),
+                             qreal(size.width()), qreal(size.height()), qreal(path.fillRule()) };
+    QByteArray key;
+    key.reserve(sizeof(header) + data.elementCount() * elementSize);
+    key.append(reinterpret_cast<const char *>(header), sizeof(header));
+    key.append(reinterpret_cast<const char *>(data.points()), data.elementCount() * 2 * sizeof(qreal));
+    key.append(reinterpret_cast<const char *>(data.elements()),
+               data.elementCount() * sizeof(QPainterPath::ElementType));
+    return key;
+}
+
 // Sample the stroked path in device space. The LCD filter needs one neighbour
 // on either side even when a repaint clips the run in the middle of a glyph.
 bool QRasterPaintEngine::drawTextOutline(const QPainterPath &path, bool noSubpixel)
@@ -2937,14 +2969,31 @@ bool QRasterPaintEngine::drawTextOutline(const QPainterPath &path, bool noSubpix
     constexpr int samples = 4;
     if (rect.width() > 32767 / samples - 2 || rect.height() > 32767)
         return false;
+    const auto mask = noSubpixel ? QWindowsTextMask::Neutral : preferred;
+    QScopedValueRollback<QWindowsTextMask> scope(currentMask, mask);
+    const QTransform matrix = s->matrix * QTransform::fromTranslate(1 - rect.x(), -rect.y())
+            * QTransform::fromScale(samples, 1);
+    static thread_local QCache<QByteArray, QImage> cache(16 * 1024 * 1024);
+    const QByteArray key = outlineMaskKey(path, matrix, s->pen, rect.size());
+    const auto blit = [&](const QImage &image, int offset) {
+        alphaPenBlt(image.constBits(), image.bytesPerLine(), 32, rect.x(), rect.y() + offset,
+                    image.width(), image.height(), true);
+    };
+    if (!key.isEmpty()) {
+        if (const auto *image = cache.object(key)) {
+            blit(*image, 0);
+            return true;
+        }
+    }
+
     QImage coverage((rect.width() + 2) * samples, rect.height(), QImage::Format_Alpha8);
     if (coverage.isNull())
         return false;
     coverage.fill(0);
     QPainter maskPainter(&coverage);
+    static_cast<QRasterPaintEngine *>(maskPainter.paintEngine())->rasterBuffer()->textOutlineMask = true;
     maskPainter.setRenderHint(QPainter::Antialiasing);
-    maskPainter.setTransform(s->matrix * QTransform::fromTranslate(1 - rect.x(), -rect.y())
-                             * QTransform::fromScale(samples, 1));
+    maskPainter.setTransform(matrix);
     QPen pen = s->pen;
     pen.setColor(Qt::white);
     maskPainter.strokePath(path, pen);
@@ -2965,14 +3014,21 @@ bool QRasterPaintEngine::drawTextOutline(const QPainterPath &path, bool noSubpix
             g += middle[i] * (p[i + 1] + p[10 - i]);
         return qRgb(qMin(255, r >> 8), qMin(255, g >> 8), qMin(255, b >> 8));
     };
-    const auto mask = noSubpixel ? QWindowsTextMask::Neutral : preferred;
-    QScopedValueRollback<QWindowsTextMask> scope(currentMask, mask);
-    QVarLengthArray<QRgb, 512> row(rect.width());
+    // Stream oversized runs without allocating a second full-size bitmap.
+    QImage image(rect.width(), key.isEmpty() ? 1 : rect.height(), QImage::Format_RGB32);
+    if (image.isNull())
+        return false;
     for (int y = 0; y < rect.height(); ++y) {
         const uchar *src = coverage.constScanLine(y);
+        QRgb *row = reinterpret_cast<QRgb *>(image.scanLine(key.isEmpty() ? 0 : y));
         for (int x = 0; x < rect.width(); ++x, src += samples)
             row[x] = filtered(src);
-        alphaPenBlt(row.constData(), rect.width() * 4, 32, rect.x(), rect.y() + y, rect.width(), 1, true);
+        if (key.isEmpty())
+            blit(image, y);
+    }
+    if (!key.isEmpty()) {
+        blit(image, 0);
+        cache.insert(key, new QImage(image), int(image.sizeInBytes()) + key.size() + 256);
     }
     return true;
 }
@@ -3857,6 +3913,10 @@ void QRasterPaintEnginePrivate::rasterize(QT_FT_Outline *outline,
     rasterParams.target = nullptr;
     rasterParams.source = outline;
     rasterParams.flags = QT_FT_RASTER_FLAG_CLIP;
+#ifdef Q_OS_WIN
+    if (rasterBuffer->textOutlineMask)
+        rasterParams.flags |= QT_FT_RASTER_FLAG_DENSE;
+#endif
     rasterParams.gray_spans = nullptr;
     rasterParams.black_spans = nullptr;
     rasterParams.bit_test = nullptr;
