@@ -1958,13 +1958,14 @@ void QTextDocumentLayoutPrivate::drawFlow(const QPointF &offset, QPainter *paint
 
     for (; !it.atEnd(); ++it) {
         QTextFrame *c = it.currentFrame();
+        const QTextBlock block = it.currentBlock();
 
         if (inRootFrame && !checkPoints.isEmpty()) {
             int currentPosInDoc;
             if (c)
                 currentPosInDoc = c->firstPosition();
             else
-                currentPosInDoc = it.currentBlock().position();
+                currentPosInDoc = block.position();
 
             // if we're past what is already laid out then we're better off
             // not trying to draw things that may not be positioned correctly yet
@@ -1980,11 +1981,12 @@ void QTextDocumentLayoutPrivate::drawFlow(const QPointF &offset, QPainter *paint
 
         if (c)
             drawFrame(offset, painter, context, c);
-        else {
+        else if (previousFrame && isEmptyBlockAfterTable(block, previousFrame)) {
             QAbstractTextDocumentLayout::PaintContext pc = context;
-            if (isEmptyBlockAfterTable(it.currentBlock(), previousFrame))
-                pc.selections.clear();
-            drawBlock(offset, painter, pc, it.currentBlock(), inRootFrame);
+            pc.selections.clear();
+            drawBlock(offset, painter, pc, block, inRootFrame);
+        } else {
+            drawBlock(offset, painter, context, block, inRootFrame);
         }
 
         // when entering a table and the previous block is empty
@@ -1993,13 +1995,13 @@ void QTextDocumentLayoutPrivate::drawFlow(const QPointF &offset, QPainter *paint
         // draw that block before the table itself the decoration
         // 'overpaints' the cursor and we need to paint it afterwards
         // again
-        if (isEmptyBlockBeforeTable(previousBlock, previousBlock.blockFormat(), it)
+        if (c && isEmptyBlockBeforeTable(previousBlock, previousBlock.blockFormat(), it)
             && previousBlock.contains(context.cursorPosition)
            ) {
             *cursorBlockNeedingRepaint = previousBlock;
         }
 
-        previousBlock = it.currentBlock();
+        previousBlock = block;
         previousFrame = c;
     }
 

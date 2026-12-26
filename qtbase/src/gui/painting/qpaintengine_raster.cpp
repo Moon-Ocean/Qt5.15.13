@@ -53,6 +53,10 @@
 #include <qrandom.h>
 #if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
 #include <QtCore/qcache.h>
+#if QT_CONFIG(thread)
+#include <QtCore/qsemaphore.h>
+#include <QtCore/qthreadpool.h>
+#endif
 #include <qvarlengtharray.h>
 #include <private/qvectorpath_p.h>
 #endif
@@ -3141,6 +3145,79 @@ static void roundGlyphCubic(qfixed c1x, qfixed c1y, qfixed c2x, qfixed c2y,
     mapper->lineTo(d);
 }
 
+struct OutlineGlyphJob
+{
+    QByteArray key;
+    QPainterPath path;
+    QTransform transform;
+    QPointF logical;
+    QPoint offset;
+    GlyphAreas areas;
+};
+
+#if QT_CONFIG(thread)
+// Isolate synchronous raster work from application tasks that may be
+// waiting on the GUI thread. Never queue jobs when the pool is busy.
+class OutlineThreadPool : public QThreadPool
+{
+public:
+    OutlineThreadPool() { setMaxThreadCount(qBound(1, maxThreadCount() - 1, 3)); }
+};
+Q_GLOBAL_STATIC(OutlineThreadPool, outlineThreadPool)
+#endif
+
+static void rasterizeOutlineBatch(OutlineGlyphJob *jobs, int count, const QPen &pen)
+{
+    QAtomicInt next(0);
+    const auto render = [&, pen] {
+        const bool round = pen.joinStyle() == Qt::RoundJoin;
+        QStroker stroker;
+        stroker.setStrokeWidth(pen.widthF());
+        if (round)
+            stroker.setRoundGlyphJoin();
+        else
+            stroker.setJoinStyle(pen.joinStyle());
+        stroker.setCapStyle(pen.capStyle());
+        stroker.setMiterLimit(pen.miterLimit());
+        stroker.setMoveToHook(qt_ft_outline_move_to);
+        stroker.setLineToHook(qt_ft_outline_line_to);
+        stroker.setCubicToHook(round ? roundGlyphCubic : qt_ft_outline_cubic_to);
+        QOutlineMapper mapper;
+        mapper.m_clip_rect = QRect(-QT_RASTER_COORD_LIMIT, -QT_RASTER_COORD_LIMIT,
+                                   QT_RASTER_COORD_LIMIT * 2, QT_RASTER_COORD_LIMIT * 2);
+        for (;;) {
+            const int i = next.fetchAndAddRelaxed(1);
+            if (i >= count)
+                break;
+            auto &job = jobs[i];
+            mapper.setMatrix(job.transform);
+            mapper.beginOutline(Qt::WindingFill);
+            stroker.strokePath(job.path, &mapper, QTransform());
+            mapper.endOutline();
+            job.areas.rect = mapper.controlPointRect.toAlignedRect();
+            job.areas.samples = rasterizeGlyphAreas(mapper.outline(), job.areas.rect);
+        }
+    };
+#if QT_CONFIG(thread)
+    if (count >= 8) {
+        if (auto *pool = outlineThreadPool()) {
+            QSemaphore done;
+            int workers = 0;
+            const auto work = [render, &done] {
+                render();
+                done.release();
+            };
+            while (workers < 3 && pool->tryStart(work))
+                ++workers;
+            render();
+            done.acquire(workers);
+            return;
+        }
+    }
+#endif
+    render();
+}
+
 static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, const QPen &pen,
                                  const QPointF &pos, const QTextItemInt &item, quint64 fontId)
 {
@@ -3179,23 +3256,43 @@ static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, cons
     key.append(reinterpret_cast<const char *>(&fontId), sizeof(fontId));
     key.append(reinterpret_cast<const char *>(header), sizeof(header));
     const int prefix = key.size();
-    QStroker stroker;
-    stroker.setStrokeWidth(pen.widthF());
-    if (round)
-        stroker.setRoundGlyphJoin();
-    else
-        stroker.setJoinStyle(pen.joinStyle());
-    stroker.setCapStyle(pen.capStyle());
-    stroker.setMiterLimit(pen.miterLimit());
-    stroker.setMoveToHook(qt_ft_outline_move_to);
-    stroker.setLineToHook(qt_ft_outline_line_to);
-    stroker.setCubicToHook(round ? roundGlyphCubic : qt_ft_outline_cubic_to);
-    QOutlineMapper mapper;
-    mapper.m_clip_rect = QRect(-QT_RASTER_COORD_LIMIT, -QT_RASTER_COORD_LIMIT,
-                               QT_RASTER_COORD_LIMIT * 2, QT_RASTER_COORD_LIMIT * 2);
     run.glyphs.reserve(glyphs.size());
     run.areas.reserve(glyphs.size());
     int total = 0;
+    const auto append = [&](const GlyphAreas *areas, QPointF logical, QPoint offset) {
+        total += areas->samples.size();
+        if (total > 4 * 1024 * 1024)
+            return false;
+        run.shape |= areas->shape.translated(logical);
+        const QRect rect = areas->rect.translated(offset);
+        run.ink |= rect;
+        run.glyphs.append({areas->id, rect});
+        run.areas.append(*areas);
+        run.areas.last().rect = rect;
+        return true;
+    };
+
+    // Read font faces and update the thread-local caches on the painting
+    // thread only. Cap both the number of outstanding paths and scratch space.
+    constexpr int batchSize = 16;
+    QVarLengthArray<OutlineGlyphJob, batchSize> pending;
+    const auto flush = [&] {
+        rasterizeOutlineBatch(pending.data(), pending.size(), pen);
+        for (auto &job : pending) {
+            if (job.areas.samples.isEmpty())
+                return false;
+            // A serial survives eviction and reuse of the same cache address.
+            static thread_local quint64 nextId = 0;
+            job.areas.id = ++nextId;
+            job.areas.shape = job.path.controlPointRect();
+            const int cost = job.key.size() + job.areas.samples.size() * sizeof(uint) + 192;
+            if (!append(&job.areas, job.logical, job.offset)
+                    || !cache.insert(job.key, new GlyphAreas(job.areas), cost))
+                return false;
+        }
+        pending.clear();
+        return true;
+    };
     for (int i = 0; i < glyphs.size(); ++i) {
         // Like SkPackedGlyphID, separate device translation from sample phase.
         const QPointF logical = positions[i].toPointF();
@@ -3206,49 +3303,41 @@ static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, cons
         const qreal placement[] = { qreal(glyphs[i]), at.x() - offset.x(), at.y() - offset.y() };
         key.truncate(prefix);
         key.append(reinterpret_cast<const char *>(placement), sizeof(placement));
-        auto *areas = cache.object(key);
-        if (!areas) {
-            QPainterPath glyph;
-            QFixedPoint zero;
-            glyph_t index = glyphs[i];
-            QFontEngine *face = engine;
-#ifdef Q_OS_MACOS
-            // Keep the fallback slot in the cache key. CoreText expects only
-            // the glyph index from that face, without Qt's high byte.
-            if (multi) {
-                face = multi->engine(QFontEngineMulti::highByte(index));
-                if (!face || face->type() != QFontEngine::Mac)
-                    return false;
-                index &= 0x00ffffff;
-            }
-#endif
-            face->addGlyphsToPath(&index, &zero, 1, &glyph, item.flags);
-            if (glyph.isEmpty())
-                continue;
-            mapper.setMatrix(QTransform(matrix.m11(), 0, 0, matrix.m22(), placement[1], placement[2]));
-            mapper.beginOutline(Qt::WindingFill);
-            stroker.strokePath(glyph, &mapper, QTransform());
-            mapper.endOutline();
-            const QRect bounds = mapper.controlPointRect.toAlignedRect();
-            auto samples = rasterizeGlyphAreas(mapper.outline(), bounds);
-            if (samples.isEmpty())
-                return false;
-            // A serial survives eviction and reuse of the same cache address.
-            static thread_local quint64 nextId = 0;
-            areas = new GlyphAreas{++nextId, bounds, samples, glyph.controlPointRect()};
-            if (!cache.insert(key, areas, key.size() + samples.size() * sizeof(uint) + 192))
+        // Publish preceding misses in order before looking up a repeated
+        // glyph. Inserting the batch can evict other entries from the cache.
+        if (!pending.isEmpty() && (pending.size() == batchSize || cache.contains(key)
+                || std::any_of(pending.cbegin(), pending.cend(),
+                               [&](const OutlineGlyphJob &job) { return job.key == key; }))) {
+            if (!flush())
                 return false;
         }
-        total += areas->samples.size();
-        if (total > 4 * 1024 * 1024)
-            return false;
-        run.shape |= areas->shape.translated(logical);
-        const QRect rect = areas->rect.translated(offset);
-        run.ink |= rect;
-        run.glyphs.append({areas->id, rect});
-        run.areas.append(*areas);
-        run.areas.last().rect = rect;
+        if (auto *areas = cache.object(key)) {
+            if (!append(areas, logical, offset))
+                return false;
+            continue;
+        }
+        QPainterPath glyph;
+        QFixedPoint zero;
+        glyph_t index = glyphs[i];
+        QFontEngine *face = engine;
+#ifdef Q_OS_MACOS
+        // Keep the fallback slot in the cache key. CoreText expects only
+        // the glyph index from that face, without Qt's high byte.
+        if (multi) {
+            face = multi->engine(QFontEngineMulti::highByte(index));
+            if (!face || face->type() != QFontEngine::Mac)
+                return false;
+            index &= 0x00ffffff;
+        }
+#endif
+        face->addGlyphsToPath(&index, &zero, 1, &glyph, item.flags);
+        if (glyph.isEmpty())
+            continue;
+        const QTransform transform(matrix.m11(), 0, 0, matrix.m22(), placement[1], placement[2]);
+        pending.append({key, glyph, transform, logical, offset, {}});
     }
+    if (!pending.isEmpty() && !flush())
+        return false;
     return !run.ink.isEmpty();
 }
 

@@ -115,6 +115,7 @@ private slots:
     void boundingRectForUnsetLineWidth();
     void boundingRectForSetLineWidth();
     void glyphLessItems();
+    void grayscaleGlyphClipping();
 #ifdef Q_OS_MACOS
     void coreTextOutlineCache();
 #endif
@@ -2060,6 +2061,32 @@ void tst_QTextLayout::coreTextOutlineCache()
     QCOMPARE(render(text, Qt::white, false), first);
 }
 #endif
+
+void tst_QTextLayout::grayscaleGlyphClipping()
+{
+    QFont font;
+    font.setPixelSize(27);
+    font.setStyleStrategy(QFont::NoSubpixelAntialias);
+    const auto draw = [&](QColor color, int width, bool complex) {
+        QImage image(256, 64, QImage::Format_ARGB32_Premultiplied);
+        image.fill(QColor(73, 153, 42, 129));
+        QPainter painter(&image);
+        painter.fillRect(63, 0, 65, 64, Qt::white);
+        QRegion clip(19, 0, width, image.height());
+        if (complex)
+            clip -= QRect(20, 0, 1, 1); // Outside the text, force the span blitter.
+        painter.setClipRegion(clip);
+        painter.setFont(font);
+        painter.setPen(color);
+        painter.drawText(QPointF(10.25, 42), QStringLiteral("WAV fi 0123456789"));
+        painter.end();
+        return image;
+    };
+    for (const QColor &ink : {QColor(Qt::black), QColor(Qt::white), QColor(31, 119, 241)}) {
+        for (int width = 175; width < 183; ++width)
+            QCOMPARE(draw(ink, width, false), draw(ink, width, true));
+    }
+}
 
 void tst_QTextLayout::glyphLessItems()
 {

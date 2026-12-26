@@ -5956,6 +5956,48 @@ void qt_alphamapblit_quint16(QRasterBuffer *rasterBuffer,
     }
 }
 
+// Blend four A8 samples at a time. Round source and destination separately
+// as in blend_pixel(), including on partially transparent backgrounds.
+static inline void blendOpaqueAlphaMap(quint32 *dst, const uchar *map, int width, quint32 color)
+{
+    int x = 0;
+#if defined(__ARM_NEON__) && defined(Q_PROCESSOR_ARM_64) && Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+    const uint8x16_t indices = { 0,0,0,0, 1,1,1,1, 2,2,2,2, 3,3,3,3 };
+    const auto ink = vreinterpretq_u8_u32(vdupq_n_u32(color));
+    const auto multiply = [](uint8x16_t value, uint8x16_t alpha) {
+        const auto lo = vmull_u8(vget_low_u8(value), vget_low_u8(alpha));
+        const auto hi = vmull_high_u8(value, alpha);
+        return vrshrn_high_n_u16(vrshrn_n_u16(vsraq_n_u16(lo, lo, 8), 8),
+                                 vsraq_n_u16(hi, hi, 8), 8);
+    };
+    for (; x <= width - 4; x += 4) {
+        const auto mask = vdupq_n_u32(qFromUnaligned<quint32>(map + x));
+        const auto a = vqtbl1q_u8(vreinterpretq_u8_u32(mask), indices);
+        auto *pixels = reinterpret_cast<uchar *>(dst + x);
+        const auto bg = multiply(vld1q_u8(pixels), vmvnq_u8(a));
+        vst1q_u8(pixels, vaddq_u8(bg, multiply(ink, a)));
+    }
+#elif defined(__SSE2__)
+    const auto ink = _mm_set1_epi32(color);
+    const auto channels = _mm_set1_epi32(0x00ff00ff);
+    const auto half = _mm_set1_epi16(128);
+    for (; x <= width - 4; x += 4) {
+        const auto mask = _mm_cvtsi32_si128(qFromUnaligned<quint32>(map + x));
+        const auto words = _mm_unpacklo_epi8(mask, _mm_setzero_si128());
+        const auto a = _mm_unpacklo_epi16(words, words);
+        const auto inv = _mm_sub_epi16(channels, a);
+        auto *pixels = reinterpret_cast<__m128i *>(dst + x);
+        const auto d = _mm_loadu_si128(pixels);
+        __m128i fg, bg;
+        BYTE_MUL_SSE2(fg, ink, a, channels, half);
+        BYTE_MUL_SSE2(bg, d, inv, channels, half);
+        _mm_storeu_si128(pixels, _mm_add_epi8(bg, fg));
+    }
+#endif
+    for (; x < width; ++x)
+        blend_pixel(dst[x], color, map[x]);
+}
+
 static void qt_alphamapblit_argb32(QRasterBuffer *rasterBuffer,
                                    int x, int y, const QRgba64 &color,
                                    const uchar *map,
@@ -5972,6 +6014,26 @@ static void qt_alphamapblit_argb32(QRasterBuffer *rasterBuffer,
 
     if (useGammaCorrection)
         colorProfile = QGuiApplicationPrivate::instance()->colorProfileForA8Text();
+
+    if ((!clip || clip->hasRectClip) && !colorProfile && color.isOpaque()) {
+        if (clip) {
+            const QRect visible = QRect(x, y, mapWidth, mapHeight).intersected(clip->clipRect);
+            if (visible.isEmpty())
+                return;
+            map += (visible.y() - y) * mapStride + visible.x() - x;
+            x = visible.x();
+            y = visible.y();
+            mapWidth = visible.width();
+            mapHeight = visible.height();
+        }
+        auto *dest = reinterpret_cast<quint32 *>(rasterBuffer->scanLine(y)) + x;
+        while (mapHeight--) {
+            blendOpaqueAlphaMap(dest, map, mapWidth, c);
+            dest += destStride;
+            map += mapStride;
+        }
+        return;
+    }
 
     QRgba64 srcColor = color;
     if (colorProfile && color.isOpaque())
