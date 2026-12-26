@@ -2534,6 +2534,31 @@ QList<QGlyphRun> QTextLine::glyphRuns(int from, int length) const
 }
 #endif // QT_NO_RAWFONT
 
+QPainterPath qt_textItemOutline(const QPointF &pos, const QTextItemInt &gf)
+{
+    QPainterPath path;
+    path.setFillRule(Qt::WindingFill);
+    if (gf.glyphs.numGlyphs)
+        gf.fontEngine->addOutlineToPath(pos.x(), pos.y(), gf.glyphs, &path, gf.flags);
+    if (gf.flags) {
+        const QFontEngine *fe = gf.fontEngine;
+        const qreal lw = fe->lineThickness().toReal();
+        if (gf.flags & QTextItem::Underline) {
+            qreal offs = fe->underlinePosition().toReal();
+            path.addRect(pos.x(), pos.y() + offs, gf.width.toReal(), lw);
+        }
+        if (gf.flags & QTextItem::Overline) {
+            qreal offs = fe->ascent().toReal() + 1;
+            path.addRect(pos.x(), pos.y() - offs, gf.width.toReal(), lw);
+        }
+        if (gf.flags & QTextItem::StrikeOut) {
+            qreal offs = fe->ascent().toReal() / 3;
+            path.addRect(pos.x(), pos.y() - offs, gf.width.toReal(), lw);
+        }
+    }
+    return path;
+}
+
 /*!
     \fn void QTextLine::draw(QPainter *painter, const QPointF &position, const QTextLayout::FormatRange *selection) const
 
@@ -2698,10 +2723,6 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
                 gf.fontEngine->addOutlineToPath(pos.x(), pos.y(), gf.glyphs, dumpToPath, gf.flags);
         }
         if (format.penProperty(QTextFormat::TextOutline).style() != Qt::NoPen) {
-            QPainterPath path;
-            path.setFillRule(Qt::WindingFill);
-
-            QGlyphLayout outlineGlyphs = gf.glyphs;
 #ifdef Q_OS_WIN
             static const bool adaptive = qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical"
                     && qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto";
@@ -2717,37 +2738,18 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
                     && !(gf.flags & QTextItem::RightToLeft)) {
                 // DirectWrite caches glyphs at quarter-pixel x positions. Snap the
                 // outline only, without changing layout, advances or caret positions.
-                offsets.resize(outlineGlyphs.numGlyphs);
+                offsets.resize(gf.glyphs.numGlyphs);
                 qreal x = pos.x();
-                for (int i = 0; i < outlineGlyphs.numGlyphs; ++i) {
-                    offsets[i] = outlineGlyphs.offsets[i];
+                for (int i = 0; i < gf.glyphs.numGlyphs; ++i) {
+                    offsets[i] = gf.glyphs.offsets[i];
                     const qreal px = (x + offsets[i].x.toReal()) * device.m11() + device.dx();
                     const qreal delta = std::round(px * 4) * 0.25 - px;
                     offsets[i].x += QFixed::fromReal(delta / device.m11());
-                    x += outlineGlyphs.effectiveAdvance(i).toReal();
+                    x += gf.glyphs.effectiveAdvance(i).toReal();
                 }
-                outlineGlyphs.offsets = offsets.data();
+                gf.glyphs.offsets = offsets.data();
             }
 #endif
-            if (outlineGlyphs.numGlyphs)
-                gf.fontEngine->addOutlineToPath(pos.x(), pos.y(), outlineGlyphs, &path, gf.flags);
-            if (gf.flags) {
-                const QFontEngine *fe = gf.fontEngine;
-                const qreal lw = fe->lineThickness().toReal();
-                if (gf.flags & QTextItem::Underline) {
-                    qreal offs = fe->underlinePosition().toReal();
-                    path.addRect(pos.x(), pos.y() + offs, gf.width.toReal(), lw);
-                }
-                if (gf.flags & QTextItem::Overline) {
-                    qreal offs = fe->ascent().toReal() + 1;
-                    path.addRect(pos.x(), pos.y() - offs, gf.width.toReal(), lw);
-                }
-                if (gf.flags & QTextItem::StrikeOut) {
-                    qreal offs = fe->ascent().toReal() / 3;
-                    path.addRect(pos.x(), pos.y() - offs, gf.width.toReal(), lw);
-                }
-            }
-
             p->save();
             p->setRenderHint(QPainter::Antialiasing);
             //Currently QPen with a Qt::NoPen style still returns a default
@@ -2765,12 +2767,12 @@ void QTextLine::draw(QPainter *p, const QPointF &pos, const QTextLayout::FormatR
                 auto *engine = static_cast<QRasterPaintEngine *>(p->paintEngine());
                 QScopedValueRollback<const uchar *> scope(engine->rasterBuffer()->textOutlineCoverage,
                         QRasterBuffer::outlineCurve(outlinePen.color().rgb()));
-                if (!engine->drawTextOutline(path, f.styleStrategy() & QFont::NoSubpixelAntialias))
-                    p->drawPath(path);
+                if (!engine->drawTextOutline(pos, gf, f.styleStrategy() & QFont::NoSubpixelAntialias))
+                    p->drawPath(qt_textItemOutline(pos, gf));
             } else
 #endif
             {
-                p->drawPath(path);
+                p->drawPath(qt_textItemOutline(pos, gf));
             }
             p->restore();
         } else {

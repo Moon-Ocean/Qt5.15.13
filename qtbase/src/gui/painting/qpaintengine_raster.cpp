@@ -2910,37 +2910,65 @@ static QWindowsTextMask windowsTextMask()
     return QWindowsTextMask::Neutral;
 }
 
-// Cache only the uncoloured LCD mask. The exact path and device-space
-// transform include shaping, font fallback, subpixel offsets and clipping.
-// The foreground, background and RGB order are applied separately on each blit.
-static QByteArray outlineMaskKey(const QPainterPath &path, const QTransform &matrix,
-                                 const QPen &pen, const QSize &size)
+// A font engine owns its identity, including the fallback slots of a multi
+// engine. A recycled engine address must never find an old run's mask.
+struct OutlineFontId : QFontEngineGlyphCache
 {
-    constexpr int entryLimit = 2 * 1024 * 1024;
-    constexpr int elementSize = 2 * sizeof(qreal) + sizeof(QPainterPath::ElementType);
-    const qint64 cost = qint64(size.width()) * size.height() * 4
-            + qint64(path.elementCount()) * elementSize;
-    if (cost > entryLimit || path.isEmpty())
+    OutlineFontId() : QFontEngineGlyphCache(QFontEngine::Format_A8, QTransform())
+    {
+        static QAtomicInteger<quint64> next(0);
+        id = next.fetchAndAddRelaxed(1);
+    }
+    quint64 id;
+};
+
+struct OutlineMask
+{
+    QRectF shape;
+    QRect rect;
+    QImage image;
+};
+
+static constexpr int outlineEntryLimit = 2 * 1024 * 1024;
+
+static QByteArray outlineMaskKey(const QPointF &pos, const QTextItemInt &item,
+                                 const QTransform &matrix, const QPen &pen)
+{
+    const QGlyphLayout &g = item.glyphs;
+    if (!g.numGlyphs || g.numGlyphs > outlineEntryLimit / QGlyphLayout::SpaceNeeded)
         return {};
 
-    const auto &data = qtVectorPathForPath(path);
-    if (!data.elements())
-        return {};
-    const qreal header[] = { matrix.m11(), matrix.m22(), matrix.dx(), matrix.dy(),
-                             pen.widthF(), pen.miterLimit(), qreal(pen.joinStyle()), qreal(pen.capStyle()),
-                             qreal(size.width()), qreal(size.height()), qreal(path.fillRule()) };
+    static char context;
+    auto *font = static_cast<OutlineFontId *>(item.fontEngine->glyphCache(
+            &context, QFontEngine::Format_A8, QTransform()));
+    if (!font) {
+        font = new OutlineFontId;
+        item.fontEngine->setGlyphCache(&context, font);
+    }
+
+    // Capture the exact inputs to addOutlineToPath, including snapped offsets,
+    // bidi, justification and decorations. Ink colour is applied at blit time.
+    const qreal header[] = { pos.x(), pos.y(), item.width.toReal(), qreal(int(item.flags)),
+                             matrix.m11(), matrix.m22(), matrix.dx(), matrix.dy(),
+                             pen.widthF(), pen.miterLimit(), qreal(pen.joinStyle()), qreal(pen.capStyle()) };
     QByteArray key;
-    key.reserve(sizeof(header) + data.elementCount() * elementSize);
+    key.reserve(sizeof(header) + sizeof(font->id) + g.numGlyphs * QGlyphLayout::SpaceNeeded);
+    key.append(reinterpret_cast<const char *>(&font->id), sizeof(font->id));
     key.append(reinterpret_cast<const char *>(header), sizeof(header));
-    key.append(reinterpret_cast<const char *>(data.points()), data.elementCount() * 2 * sizeof(qreal));
-    key.append(reinterpret_cast<const char *>(data.elements()),
-               data.elementCount() * sizeof(QPainterPath::ElementType));
+    const auto append = [&](const auto *data) {
+        key.append(reinterpret_cast<const char *>(data), g.numGlyphs * sizeof(*data));
+    };
+    append(g.glyphs);
+    append(g.advances);
+    append(g.offsets);
+    append(g.justifications);
+    append(g.attributes);
     return key;
 }
 
 // Sample the stroked path in device space. The LCD filter needs one neighbour
 // on either side even when a repaint clips the run in the middle of a glyph.
-bool QRasterPaintEngine::drawTextOutline(const QPainterPath &path, bool noSubpixel)
+bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt &item, bool noSubpixel)
 {
     ensurePen();
     ensureRasterState();
@@ -2956,11 +2984,27 @@ bool QRasterPaintEngine::drawTextOutline(const QPainterPath &path, bool noSubpix
 
     if (s->pen.joinStyle() != Qt::SvgMiterJoin && s->pen.joinStyle() != Qt::RoundJoin)
         return false;
-    const qreal limit = s->pen.joinStyle() == Qt::RoundJoin ? 1 : qMax(qreal(1), s->pen.miterLimit());
-    const qreal pad = s->pen.widthF() * limit * 0.5;
-    const QRectF shape = path.controlPointRect().adjusted(-pad, -pad, pad, pad);
-    QRectF bounds = s->matrix.mapRect(shape).adjusted(-1, -1, 1, 1);
-    bounds &= QRectF(0, 0, buffer->width(), buffer->height());
+    const auto mask = noSubpixel ? QWindowsTextMask::Neutral : preferred;
+    QScopedValueRollback<QWindowsTextMask> scope(currentMask, mask);
+    static thread_local QCache<QByteArray, OutlineMask> cache(16 * 1024 * 1024);
+    // Integer device translations move a mask without changing its samples.
+    const QPoint origin = qAbs(s->matrix.dx()) < 1e8 && qAbs(s->matrix.dy()) < 1e8
+            ? QPoint(qFloor(s->matrix.dx()), qFloor(s->matrix.dy())) : QPoint();
+    const QTransform local = s->matrix * QTransform::fromTranslate(-origin.x(), -origin.y());
+    QByteArray key = outlineMaskKey(pos, item, local, s->pen);
+    const auto *cached = key.isEmpty() ? nullptr : cache.object(key);
+    QPainterPath path;
+    QRectF shape;
+    if (cached) {
+        shape = cached->shape.translated(origin);
+    } else {
+        path = qt_textItemOutline(pos, item);
+        const qreal limit = s->pen.joinStyle() == Qt::RoundJoin ? 1 : qMax(qreal(1), s->pen.miterLimit());
+        const qreal pad = s->pen.widthF() * limit * 0.5;
+        shape = s->matrix.mapRect(path.controlPointRect().adjusted(-pad, -pad, pad, pad))
+                .adjusted(-1, -1, 1, 1);
+    }
+    QRectF bounds = shape.intersected(QRectF(0, 0, buffer->width(), buffer->height()));
     if (clip)
         bounds &= clip->clipRect;
     if (bounds.isEmpty())
@@ -2969,22 +3013,27 @@ bool QRasterPaintEngine::drawTextOutline(const QPainterPath &path, bool noSubpix
     constexpr int samples = 4;
     if (rect.width() > 32767 / samples - 2 || rect.height() > 32767)
         return false;
-    const auto mask = noSubpixel ? QWindowsTextMask::Neutral : preferred;
-    QScopedValueRollback<QWindowsTextMask> scope(currentMask, mask);
+
+    const auto blit = [&](const QImage &image, QPoint topLeft) {
+        const QRect slice = rect.intersected(QRect(topLeft, image.size()));
+        if (slice.isEmpty())
+            return;
+        const QPoint offset = slice.topLeft() - topLeft;
+        alphaPenBlt(image.constScanLine(offset.y()) + offset.x() * 4, image.bytesPerLine(), 32,
+                    slice.x(), slice.y(), slice.width(), slice.height(), true);
+    };
+    // A caret repaint can consume a slice of an existing mask. Never use a
+    // partially generated mask outside its original coverage.
+    if (cached && cached->rect.translated(origin).contains(rect)) {
+        blit(cached->image, cached->image.offset() + origin);
+        return true;
+    }
+    if (cached)
+        path = qt_textItemOutline(pos, item);
+    if (qint64(rect.width()) * rect.height() * 4 + key.size() + 256 > outlineEntryLimit)
+        key.clear();
     const QTransform matrix = s->matrix * QTransform::fromTranslate(1 - rect.x(), -rect.y())
             * QTransform::fromScale(samples, 1);
-    static thread_local QCache<QByteArray, QImage> cache(16 * 1024 * 1024);
-    const QByteArray key = outlineMaskKey(path, matrix, s->pen, rect.size());
-    const auto blit = [&](const QImage &image, int offset) {
-        alphaPenBlt(image.constBits(), image.bytesPerLine(), 32, rect.x(), rect.y() + offset,
-                    image.width(), image.height(), true);
-    };
-    if (!key.isEmpty()) {
-        if (const auto *image = cache.object(key)) {
-            blit(*image, 0);
-            return true;
-        }
-    }
 
     QImage coverage((rect.width() + 2) * samples, rect.height(), QImage::Format_Alpha8);
     if (coverage.isNull())
@@ -2999,36 +3048,54 @@ bool QRasterPaintEngine::drawTextOutline(const QPainterPath &path, bool noSubpix
     maskPainter.strokePath(path, pen);
     maskPainter.end();
 
+    // The miter limit is a conservative bound. Skip transparent rows above
+    // and below the actual stroke for filtering, caching and compositing.
+    const auto emptyRow = [&](int y) {
+        const uchar *row = coverage.constScanLine(y);
+        return !row[0] && !memcmp(row, row + 1, coverage.width() - 1);
+    };
+    int top = 0, bottom = rect.height();
+    while (top < bottom && emptyRow(top))
+        ++top;
+    if (top == bottom)
+        return true;
+    while (emptyRow(bottom - 1))
+        --bottom;
+
     // As in Skia src/core/SkScalerContext.cpp, sample a Gaussian (sigma 5/3)
-    // over three pixels. The outer channels are shifted by a third pixel.
-    // The integer weights sum to 272, with 256 representing full coverage.
+    // over three pixels. Each channel sums to at most 272 * 255, so the
+    // three 20-bit accumulators can share a multiply without carrying.
     const auto filtered = [](const uchar *p) {
-        constexpr int first[] = { 3, 11, 28, 51, 64, 57, 36, 16, 5, 1 };
-        constexpr int middle[] = { 2, 8, 22, 43, 61 };
-        int r = 0, g = 0, b = 0;
-        for (int i = 0; i < 10; ++i) {
-            r += first[i] * p[i];
-            b += first[i] * p[11 - i];
-        }
-        for (int i = 0; i < 5; ++i)
-            g += middle[i] * (p[i + 1] + p[10 - i]);
-        return qRgb(qMin(255, r >> 8), qMin(255, g >> 8), qMin(255, b >> 8));
+        constexpr quint64 r = 1, g = r << 20, b = r << 40;
+        constexpr quint64 weights[] = {
+            3*r, 11*r + 2*g, 28*r + 8*g + b, 51*r + 22*g + 5*b,
+            64*r + 43*g + 16*b, 57*r + 61*g + 36*b, 36*r + 61*g + 57*b, 16*r + 43*g + 64*b,
+            5*r + 22*g + 51*b, r + 8*g + 28*b, 2*g + 11*b, 3*b
+        };
+        quint64 sum = 0;
+        for (int i = 0; i < 12; ++i)
+            sum += p[i] * weights[i];
+        return qRgb(qMin(255, int(sum >> 8) & 511), qMin(255, int(sum >> 28) & 511),
+                    qMin(255, int(sum >> 48)));
     };
     // Stream oversized runs without allocating a second full-size bitmap.
-    QImage image(rect.width(), key.isEmpty() ? 1 : rect.height(), QImage::Format_RGB32);
+    QImage image(rect.width(), key.isEmpty() ? 1 : bottom - top, QImage::Format_RGB32);
     if (image.isNull())
         return false;
-    for (int y = 0; y < rect.height(); ++y) {
+    for (int y = top; y < bottom; ++y) {
         const uchar *src = coverage.constScanLine(y);
-        QRgb *row = reinterpret_cast<QRgb *>(image.scanLine(key.isEmpty() ? 0 : y));
+        QRgb *row = reinterpret_cast<QRgb *>(image.scanLine(key.isEmpty() ? 0 : y - top));
         for (int x = 0; x < rect.width(); ++x, src += samples)
             row[x] = filtered(src);
         if (key.isEmpty())
-            blit(image, y);
+            blit(image, rect.topLeft() + QPoint(0, y));
     }
     if (!key.isEmpty()) {
-        blit(image, 0);
-        cache.insert(key, new QImage(image), int(image.sizeInBytes()) + key.size() + 256);
+        const QPoint start = rect.topLeft() + QPoint(0, top);
+        blit(image, start);
+        image.setOffset(start - origin);
+        cache.insert(key, new OutlineMask{shape.translated(-origin), rect.translated(-origin), image},
+                     int(image.sizeInBytes()) + key.size() + 256);
     }
     return true;
 }

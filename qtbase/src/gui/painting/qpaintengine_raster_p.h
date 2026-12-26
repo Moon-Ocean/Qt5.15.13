@@ -71,6 +71,10 @@ class QOutlineMapper;
 class QRasterPaintEnginePrivate;
 class QRasterBuffer;
 class QClipData;
+#ifdef Q_OS_WIN
+class QTextItemInt;
+QPainterPath qt_textItemOutline(const QPointF &pos, const QTextItemInt &item);
+#endif
 
 class QRasterPaintEngineState : public QPainterState
 {
@@ -212,7 +216,7 @@ public:
     HDC getDC() const;
     void releaseDC(HDC hdc) const;
     static bool clearTypeFontsEnabled();
-    bool drawTextOutline(const QPainterPath &path, bool noSubpixel);
+    bool drawTextOutline(const QPointF &pos, const QTextItemInt &item, bool noSubpixel);
 #endif
 
     QRasterBuffer *rasterBuffer();
