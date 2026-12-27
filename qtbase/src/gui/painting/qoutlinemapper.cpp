@@ -106,10 +106,22 @@ void QOutlineMapper::curveTo(const QPointF &cp1, const QPointF &cp2, const QPoin
                 QVector<QPointF> points;
             };
             static thread_local Segment segments[64][2];
-            auto &bucket = segments[qHashBits(&bezier, sizeof(bezier)) & 63];
+            // For grid-aligned controls, even nine cubic subdivisions
+            // (27 extra fractional bits) are exact in double precision.
+            // Translate only these curves to share their subdivision.
+            const auto onGrid = [](qreal v) {
+                return qAbs(v) <= 32768 && v * 64 == int(v * 64);
+            };
+            const auto aligned = [&](QPointF p) { return onGrid(p.x()) && onGrid(p.y()); };
+            const bool relative = sizeof(qreal) == sizeof(double) && aligned(bezier.pt1())
+                    && aligned(cp1) && aligned(cp2) && aligned(ep);
+            const QPointF origin = relative ? bezier.pt1() : QPointF();
+            const QBezier key = relative ? QBezier::fromPoints(QPointF(), cp1 - origin,
+                                                               cp2 - origin, ep - origin) : bezier;
+            auto &bucket = segments[qHashBits(&key, sizeof(key)) & 63];
             const auto matches = [&](const Segment &s) {
                 return !s.points.isEmpty() && s.tolerance == threshold
-                    && !memcmp(&bezier, &s.curve, sizeof(bezier));
+                    && !memcmp(&key, &s.curve, sizeof(key));
             };
             Segment &segment = bucket[0];
             const Segment *hit = matches(segment) ? &segment : matches(bucket[1]) ? &bucket[1] : nullptr;
@@ -119,15 +131,19 @@ void QOutlineMapper::curveTo(const QPointF &cp1, const QPointF &cp2, const QPoin
                 m_elements.resize(start + points.size());
                 memcpy(m_elements.data() + start, points.constData(), points.size() * sizeof(QPointF));
             } else {
-                bezier.addToPolygon(m_elements, threshold);
+                key.addToPolygon(m_elements, threshold);
                 const int n = m_elements.size() - start;
                 if (n >= 8 && n <= 128) {
                     qSwap(segment, bucket[1]);
-                    segment.curve = bezier;
+                    segment.curve = key;
                     segment.tolerance = threshold;
                     segment.points.resize(n);
                     memcpy(segment.points.data(), m_elements.data() + start, n * sizeof(QPointF));
                 }
+            }
+            if (relative) {
+                for (int i = start; i < m_elements.size(); ++i)
+                    m_elements.data()[i] += origin;
             }
         } else {
             bezier.addToPolygon(m_elements, threshold);
@@ -202,13 +218,34 @@ QT_FT_Outline *QOutlineMapper::convertPath(const QVectorPath &path)
     const bool reusable = count >= 8 && count <= 128 && path.elements() && path.isCurved()
             && m_transform.type() >= QTransform::TxRotate && m_transform.isAffine()
             && QRectF(m_clip_rect).contains(m_transform.mapRect(path.controlPointRect()));
+    QPointF delta;
+    const auto sameGeometry = [&]() {
+        const auto *old = last.input.constData();
+        const auto *points = path.points();
+        if (!memcmp(old, points, 2 * count * sizeof(qreal)))
+            return true;
+        if (!path.isConvex() || last.start != 0)
+            return false;
+        delta = QPointF(points[0] - old[0], points[1] - old[1]);
+        // A translation does not change subdivision. Only reuse the
+        // flattened vertices when every control point moves with it.
+        for (int i = 0; i < count * 2; i += 2) {
+            if (old[i] + delta.x() != points[i] || old[i+1] + delta.y() != points[i+1])
+                return false;
+        }
+        return true;
+    };
     if (reusable && last.commands.size() == count && last.threshold == m_curve_threshold
         && !memcmp(last.commands.constData(), path.elements(), count * sizeof(*path.elements()))
-        && !memcmp(last.input.constData(), path.points(), 2 * count * sizeof(qreal))) {
+        && sameGeometry()) {
         const int n = last.vertices.size();
         m_elements.resize(n);
         m_element_types.resize(n);
-        memcpy(m_elements.data(), last.vertices.constData(), n * sizeof(QPointF));
+        if (delta.x() == 0 && delta.y() == 0)
+            memcpy(m_elements.data(), last.vertices.constData(), n * sizeof(QPointF));
+        else
+            for (int i = 0; i < n; ++i)
+                m_elements.data()[i] = last.vertices.at(i) + delta;
         memcpy(m_element_types.data(), last.lines.constData(), n * sizeof(*path.elements()));
         m_subpath_start = last.start;
         endOutline();
@@ -380,7 +417,7 @@ void QOutlineMapper::convertElements(const QPointF *elements,
                                        int element_count)
 {
 
-    if (types && element_count >= 128
+    if (types && element_count >= 24
         && std::find(types, types + element_count, QPainterPath::CurveToElement) == types + element_count) {
         // Most expanded strokes have already been flattened by curveTo().
         // Reserve a contiguous output range and set all on-curve tags at once.

@@ -4407,6 +4407,10 @@ void QPainter::drawArc(const QRectF &r, int a, int alen)
 
     QRectF rect = r.normalized();
 
+    if (d->extended && d->extended == d->engine && d->engine->type() == QPaintEngine::Raster
+        && qt_drawRasterArc(d->extended, rect, a, alen))
+        return;
+
     QPainterPath path;
     path.arcMoveTo(rect, a/16.0);
     path.arcTo(rect, a/16.0, alen/16.0);

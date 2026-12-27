@@ -100,76 +100,63 @@ QBezier QBezier::getSubRange(qreal t0, qreal t1) const
     return result;
 }
 
-void QBezier::addToPolygon(QPolygonF *polygon, qreal bezier_flattening_threshold) const
+// Traverse the two halves in parameter order. The endpoint of the
+// left half is also the start of the right half, so the stack only
+// needs the two remaining controls and the endpoint of each segment.
+template <typename Append>
+static inline void flattenBezier(const QBezier &curve, qreal threshold, Append append)
 {
-    QBezier beziers[10];
-    int levels[10];
-    beziers[0] = *this;
-    levels[0] = 9;
-    int top = 0;
-
-    while (top >= 0) {
-        QBezier *b = &beziers[top];
-        // check if we can pop the top bezier curve from the stack
-        qreal y4y1 = b->y4 - b->y1;
-        qreal x4x1 = b->x4 - b->x1;
-        qreal l = qAbs(x4x1) + qAbs(y4y1);
-        qreal d;
-        if (l > 1.) {
-            d = qAbs( (x4x1)*(b->y1 - b->y2) - (y4y1)*(b->x1 - b->x2) )
-                + qAbs( (x4x1)*(b->y1 - b->y3) - (y4y1)*(b->x1 - b->x3) );
+    constexpr int maxDepth = 9;
+    struct Tail {
+        QPointF b, c, end;
+        int depth;
+    };
+    Tail stack[maxDepth + 1];
+    Tail *top = stack;
+    QPointF a = curve.pt1();
+    *top = {curve.pt2(), curve.pt3(), curve.pt4(), 0};
+    for (;;) {
+        const QPointF chord = top->end - a;
+        const QPointF ab = a - top->b;
+        const QPointF ac = a - top->c;
+        qreal length = chord.manhattanLength();
+        qreal distance;
+        if (length > 1) {
+            distance = qAbs(chord.x() * ab.y() - chord.y() * ab.x())
+                     + qAbs(chord.x() * ac.y() - chord.y() * ac.x());
         } else {
-            d = qAbs(b->x1 - b->x2) + qAbs(b->y1 - b->y2) +
-                qAbs(b->x1 - b->x3) + qAbs(b->y1 - b->y3);
-            l = 1.;
+            distance = qAbs(ab.x()) + qAbs(ab.y()) + qAbs(ac.x()) + qAbs(ac.y());
+            length = 1;
         }
-        if (d < bezier_flattening_threshold * l || levels[top] == 0) {
-            // good enough, we pop it off and add the endpoint
-            polygon->append(QPointF(b->x4, b->y4));
+        if (distance < threshold * length || top->depth == maxDepth) {
+            a = top->end;
+            append(a);
+            if (top == stack)
+                break;
             --top;
         } else {
-            // split, second half of the polygon goes lower into the stack
-            std::tie(b[1], b[0]) = b->split();
-            levels[top + 1] = --levels[top];
+            const QPointF p = (a + top->b) * qreal(0.5);
+            const QPointF q = (top->b + top->c) * qreal(0.5);
+            const QPointF r = (top->c + top->end) * qreal(0.5);
+            const QPointF left = (p + q) * qreal(0.5);
+            const QPointF right = (q + r) * qreal(0.5);
+            top->b = right;
+            top->c = r;
+            ++top->depth;
+            top[1] = {p, left, (left + right) * qreal(0.5), top->depth};
             ++top;
         }
     }
 }
 
+void QBezier::addToPolygon(QPolygonF *polygon, qreal bezier_flattening_threshold) const
+{
+    flattenBezier(*this, bezier_flattening_threshold, [polygon](QPointF p) { polygon->append(p); });
+}
+
 void QBezier::addToPolygon(QDataBuffer<QPointF> &polygon, qreal bezier_flattening_threshold) const
 {
-    QBezier beziers[10];
-    int levels[10];
-    beziers[0] = *this;
-    levels[0] = 9;
-    int top = 0;
-
-    while (top >= 0) {
-        QBezier *b = &beziers[top];
-        // check if we can pop the top bezier curve from the stack
-        qreal y4y1 = b->y4 - b->y1;
-        qreal x4x1 = b->x4 - b->x1;
-        qreal l = qAbs(x4x1) + qAbs(y4y1);
-        qreal d;
-        if (l > 1.) {
-            d = qAbs( (x4x1)*(b->y1 - b->y2) - (y4y1)*(b->x1 - b->x2) )
-                + qAbs( (x4x1)*(b->y1 - b->y3) - (y4y1)*(b->x1 - b->x3) );
-        } else {
-            d = qAbs(b->x1 - b->x2) + qAbs(b->y1 - b->y2) +
-                qAbs(b->x1 - b->x3) + qAbs(b->y1 - b->y3);
-            l = 1.;
-        }
-        if (d < bezier_flattening_threshold * l || levels[top] == 0) {
-            // good enough, we pop it off and add the endpoint
-            polygon.add(QPointF(b->x4, b->y4));
-            --top;
-        } else {
-            // split, second half of the polygon goes lower into the stack
-            std::tie(b[1], b[0]) = b->split();
-            levels[top + 1] = --levels[top];
-            ++top;
-        }
-    }
+    flattenBezier(*this, bezier_flattening_threshold, [&polygon](QPointF p) { polygon.add(p); });
 }
 
 QRectF QBezier::bounds() const

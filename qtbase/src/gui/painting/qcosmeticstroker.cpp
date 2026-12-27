@@ -41,6 +41,7 @@
 #include "private/qpainterpath_p.h"
 #include "private/qrgba64_p.h"
 #include "private/qsimd_p.h"
+#include <type_traits>
 #include <qdebug.h>
 
 QT_BEGIN_NAMESPACE
@@ -1029,6 +1030,54 @@ static Q_ALWAYS_INLINE void drawCoveragePair(QCosmeticStroker *s, int x, int y, 
     }
 }
 
+// Like Skia's horizontal and vertical hairline blitters, clip the two
+// constant-coverage strips once. The end pixels still use cap coverage.
+template<bool vertical>
+static inline void drawStraightRun(QCosmeticStroker *s, int start, int stop, int position)
+{
+    const int pos = position >> 16;
+    const uint alpha = quint8(position >> 8);
+    const auto &clip = s->clip;
+    start = qMax(start, vertical ? clip.top() : clip.left());
+    stop = qMin(stop, 1 + (vertical ? clip.bottom() : clip.right()));
+    if (stop <= start)
+        return;
+    for (int i = 0; i < 2; ++i) {
+        const int coord = pos + i;
+        const uint weight = i ? alpha : 255 - alpha;
+        if (!weight || coord < (vertical ? clip.left() : clip.top())
+            || coord > (vertical ? clip.right() : clip.bottom()))
+            continue;
+        const uint ink = s->color;
+        auto *pixels = s->pixels + qsizetype(vertical ? start : coord) * s->ppl + (vertical ? coord : start);
+        const int step = vertical ? s->ppl : 1;
+        int j = 0;
+#if defined(__SSE2__)
+        if (!vertical) {
+            const auto zero = _mm_setzero_si128();
+            const auto source = _mm_mullo_epi16(_mm_unpacklo_epi8(_mm_set1_epi32(ink), zero),
+                                                _mm_set1_epi16(short(weight)));
+            const auto inv = _mm_set1_epi16(short(255 - weight));
+            const auto blend = [&](const __m128i &d) {
+                const auto v = _mm_add_epi16(source, _mm_mullo_epi16(d, inv));
+                return _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(v, _mm_srli_epi16(v, 8)),
+                                                     _mm_set1_epi16(128)), 8);
+            };
+            for (; j + 4 <= stop - start; j += 4) {
+                auto *p = reinterpret_cast<__m128i *>(pixels + j);
+                const auto d = _mm_loadu_si128(p);
+                _mm_storeu_si128(p, _mm_packus_epi16(blend(_mm_unpacklo_epi8(d, zero)),
+                                                     blend(_mm_unpackhi_epi8(d, zero))));
+            }
+        }
+#endif
+        for (; j < stop - start; ++j) {
+            auto &dst = pixels[qsizetype(j) * step];
+            dst = INTERPOLATE_PIXEL_255(ink, weight, dst, 255 - weight);
+        }
+    }
+}
+
 template<DrawPixel drawPixel, class Dasher>
 static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx2, qreal ry2, int caps)
 {
@@ -1086,7 +1135,11 @@ static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx
         dasher.adjust();
         x += xinc;
         ++y;
-        if (y < ys) {
+        if (drawPixel == drawPixelARGB32 && std::is_same<Dasher, NoDasher>::value
+            && !dx && ys - y >= 8 && qAlpha(stroker->color) == 255) {
+            drawStraightRun<true>(stroker, y, ys, x);
+            y = ys;
+        } else if (y < ys) {
             do {
                 if (dasher.on()) {
                     uint alpha = (quint8)(x >> 8);
@@ -1147,7 +1200,11 @@ static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx
         y += yinc;
         ++x;
         // draw line
-        if (x < xs) {
+        if (drawPixel == drawPixelARGB32 && std::is_same<Dasher, NoDasher>::value
+            && !dy && xs - x >= 8 && qAlpha(stroker->color) == 255) {
+            drawStraightRun<false>(stroker, x, xs, y);
+            x = xs;
+        } else if (x < xs) {
             do {
                 if (dasher.on()) {
                     uint alpha = (quint8)(y >> 8);

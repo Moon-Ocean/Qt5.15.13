@@ -131,6 +131,8 @@ public:
 /*******************************************************************************
  * QRasterPaintEngine
  */
+bool qt_drawRasterArc(QPaintEngineEx *engine, const QRectF &rect, int start, int span);
+
 class Q_GUI_EXPORT QRasterPaintEngine : public QPaintEngineEx
 {
     Q_DECLARE_PRIVATE(QRasterPaintEngine)

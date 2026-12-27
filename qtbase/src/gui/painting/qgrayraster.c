@@ -471,6 +471,25 @@ QT_FT_END_STMNT
 
 
   static GRAY_INLINE void
+  gray_add_block_cell( RAS_ARG_ unsigned int column, TCoord row, TArea area, int cover )
+  {
+    TDenseCell* dst = ras.dense + row * (ras.count_ex + 1) + column;
+    const unsigned int bit = 1u << (column & 31);
+    unsigned int* word = ras.block_map + row * ras.block_stride + (column >> 5);
+    if ( *word & bit )
+    {
+      dst->area += area;
+      dst->cover += cover;
+    }
+    else
+    {
+      *word |= bit;
+      dst->area = area;
+      dst->cover = cover;
+    }
+  }
+
+  static GRAY_INLINE void
   gray_record_cell( RAS_ARG )
   {
     if ( ras.area | ras.cover )
@@ -484,15 +503,8 @@ QT_FT_END_STMNT
         TDenseCell* dst = ras.dense + ras.ey * (ras.count_ex + 1) + column;
         if ( ras.block_map )
         {
-          const unsigned int bit = 1u << (column & 31);
-          unsigned int* word = ras.block_map + ras.ey * ras.block_stride + (column >> 5);
-          if ( !(*word & bit) )
-          {
-            *word |= bit;
-            dst->area = ras.area;
-            dst->cover = ras.cover;
-            return;
-          }
+          gray_add_block_cell( RAS_VAR_ column, ras.ey, ras.area, ras.cover );
+          return;
         }
         dst->area += ras.area;
         dst->cover += ras.cover;
@@ -715,7 +727,16 @@ QT_FT_END_STMNT
         goto End;
       }
       if ( TRUNC(ras.x) < ras.min_ex && TRUNC(to_x) < ras.min_ex )
+      {
+        /* The off-screen column contributes only winding. A horizontal
+           run there needs no division or traversal of intermediate cells. */
+        if ( ey1 == ey2 )
+        {
+          ras.cover += fy2 - fy1;
+          goto End;
+        }
         dx = 0;
+      }
     }
 
     /* everything is on a single scanline */
@@ -841,6 +862,31 @@ QT_FT_END_STMNT
       }
       mod -= (int)dy;
 
+      /* Walk the full rows of steep edges directly. The starting
+         partial row is already committed; leave the final partial
+         row to the normal cell accumulator. */
+      if ( ras.block_map && ras.count_ex >= 512 && ey1 != ey2 && dx > -dy && dx < dy
+           && TRUNC( x ) >= ras.min_ex && TRUNC( x ) < ras.max_ex
+           && TRUNC( to_x ) >= ras.min_ex && TRUNC( to_x ) < ras.max_ex )
+      {
+        const TCoord height = incr * ONE_PIXEL;
+        while ( ey1 != ey2 && (unsigned int)(ey1 - ras.min_ey) < (unsigned int)ras.count_ey )
+        {
+          const TCoord col = TRUNC( x );
+          const TCoord row = ey1 - ras.min_ey;
+          const TCoord phase = mod + rem;
+          x2 = x + lift + (phase >= 0);
+          if ( TRUNC( x2 ) != col )
+            break;
+          mod = phase - (phase >= 0 ? dy : 0);
+          gray_add_block_cell( RAS_VAR_ (unsigned int)(col - ras.min_ex + 1), row,
+                               (TArea)((x & (ONE_PIXEL - 1)) + (x2 & (ONE_PIXEL - 1))) * height,
+                               height );
+          ey1 += incr;
+          x = x2;
+        }
+        gray_set_cell( RAS_VAR_ TRUNC( x ), ey1 );
+      }
       while ( ey1 != ey2 )
       {
         if ( ras.block_map && (ey1 < ras.min_ey || ey1 >= ras.min_ey + ras.count_ey) )
@@ -854,9 +900,18 @@ QT_FT_END_STMNT
         }
 
         x2 = x + delta;
-        gray_render_scanline( RAS_VAR_ ey1, x,
-                                       (TCoord)( ONE_PIXEL - first ), x2,
-                                       (TCoord)first );
+        /* A steep edge usually stays in one column for a whole row.
+           Accumulate the same trapezoid without the multi-cell setup. */
+        if ( TRUNC( x ) == TRUNC( x2 ) )
+        {
+          const TCoord height = incr * ONE_PIXEL;
+          ras.area += (TArea)((x & (ONE_PIXEL - 1)) + (x2 & (ONE_PIXEL - 1))) * height;
+          ras.cover += height;
+        }
+        else
+          gray_render_scanline( RAS_VAR_ ey1, x,
+                                         (TCoord)( ONE_PIXEL - first ), x2,
+                                         (TCoord)first );
         x = x2;
 
         ey1 += incr;
@@ -1738,6 +1793,41 @@ QT_FT_END_STMNT
 
   } TBand;
 
+  /* A dense strip cannot run out of linked cells. For a polygon,
+     only rasterize edges which reach the current strip. Start a new
+     run at the original endpoint to preserve the subpixel phase. */
+  static void
+  gray_render_polygon( RAS_ARG )
+  {
+    const QT_FT_Vector *points = ras.outline.points;
+    const TPos top = ras.min_ey * 64;
+    const TPos bottom = (ras.min_ey + ras.count_ey) * 64;
+    int c, first = 0;
+    for ( c = 0; c < ras.outline.n_contours; ++c )
+    {
+      const int last = ras.outline.contours[c];
+      int i;
+      int prev = last;
+      int active = 0;
+      for ( i = first; i <= last; prev = i, ++i )
+      {
+        const TPos a = points[prev].y, b = points[i].y;
+        if ( (a < top && b < top) || (a >= bottom && b >= bottom) )
+        {
+          active = 0;
+          continue;
+        }
+        if ( !active )
+          gray_move_to( points + prev, worker );
+        gray_render_line( RAS_VAR_ UPSCALE(points[i].x), UPSCALE(b) );
+        active = 1;
+      }
+      first = last + 1;
+    }
+    if ( !ras.invalid )
+      gray_record_cell( RAS_VAR );
+  }
+
   static int
   gray_convert_glyph_inner( RAS_ARG )
   {
@@ -1939,10 +2029,13 @@ QT_FT_END_STMNT
         const int words = (int)((stride + 31) / 32);
         const size_t row_bytes = stride * sizeof(TDenseCell) + words * sizeof(unsigned int);
         const TPos capacity = (TPos)(ras.buffer_size / row_bytes);
-        /* Reuse the caller's storage for smaller patches too, provided
-           the entire patch fits without additional band passes. */
-        if ( (stride * height >= 16384 && capacity >= 32) ||
-             (stride * height >= 2048 && capacity >= height) )
+        /* Wide outlines can fit fewer than 32 rows, particularly when
+           TArea is 64 bit. Keep using the large worker pool in that
+           case instead of allocating and scanning an image-sized mask.
+           Smaller patches need to fit in a single pass. */
+        if ( (stride * height >= 16384 &&
+              (capacity >= 32 || (capacity >= 8 && ras.buffer_size >= 128 * 1024))) ||
+             (stride * height >= 1024 && capacity >= height) )
         {
           if ( height > capacity )
             height = capacity;
@@ -1955,6 +2048,26 @@ QT_FT_END_STMNT
         if ( ras.dense )
         {
           int error = 0;
+          int polygon = 0;
+          if ( ras.block_map && ras.count_ex >= 512 && ras.outline.n_points >= 256 )
+          {
+            int i, last = -1;
+            for ( i = 0; i < ras.outline.n_contours; ++i )
+            {
+              const int end = ras.outline.contours[i];
+              if ( end <= last || end >= ras.outline.n_points )
+              {
+                ras.dense = NULL;
+                ras.block_map = NULL;
+                return ErrRaster_Invalid_Outline;
+              }
+              last = end;
+            }
+            for ( i = 0; i < ras.outline.n_points; ++i )
+              if ( ras.outline.tags[i] != QT_FT_CURVE_TAG_ON )
+                break;
+            polygon = i == ras.outline.n_points;
+          }
           for ( ; ras.min_ey < ras.max_ey; ras.min_ey += ras.count_ey )
           {
             ras.count_ey = ras.max_ey - ras.min_ey;
@@ -1966,7 +2079,10 @@ QT_FT_END_STMNT
             else
               QT_FT_MEM_SET( ras.dense, 0, stride * ras.count_ey * sizeof(TDenseCell) );
             ras.invalid = 1;
-            error = gray_convert_glyph_inner( RAS_VAR );
+            if ( polygon )
+              gray_render_polygon( RAS_VAR );
+            else
+              error = gray_convert_glyph_inner( RAS_VAR );
             if ( error )
               break;
             if ( ras.block_map )

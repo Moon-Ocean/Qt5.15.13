@@ -247,7 +247,10 @@ static Q_ALWAYS_INLINE void fillRun(uint *dst, uint color, int n)
     qt_memfill(dst, color, n);
 }
 
-static bool paintSolidRuns(bool opaque, const QSpan *spans, int count, ProcessSpans blend, void *data, int dx, int dy)
+using RasterStrips = QVector<QVector<QSpan>>;
+
+static bool paintSolidRuns(bool opaque, const QSpan *spans, int count, ProcessSpans blend, void *data,
+                           int dx, int dy, const RasterStrips *strips = nullptr)
 {
     if (blend == qt_span_clip || blend == qt_span_fill_clipped)
         return false;
@@ -264,6 +267,8 @@ static bool paintSolidRuns(bool opaque, const QSpan *spans, int count, ProcessSp
         return false;
 #endif
     const bool clipped = blend == qt_span_fill_clipRect;
+    if (strips && (clipped || dx || dy || opaque))
+        return false;
     if (!clipped && blend != brush->unclipped_blend)
         return false;
     const QRect bounds = clipped ? brush->clip->clipRect : QRect(0, 0, rb->width(), rb->height());
@@ -279,15 +284,15 @@ static bool paintSolidRuns(bool opaque, const QSpan *spans, int count, ProcessSp
     Q_UNUSED(opaque);
 #endif
     uint levels[256];
-    const bool lookup = count >= 1024;
+    const bool lookup = strips || count >= 1024;
     if (lookup) {
         for (uint i = 0; i < 256; ++i)
             levels[i] = BYTE_MUL(color, i);
     }
     if (!clipped && !dx && !dy) {
-        const auto paint = [&](int begin, int end) {
+        const auto paint = [&](const QSpan *runs, int begin, int end) {
             for (int i = begin; i < end; ++i) {
-                const QSpan &span = spans[i];
+                const QSpan &span = runs[i];
                 uint *dst = reinterpret_cast<uint *>(rb->scanLine(span.y)) + span.x;
                 const uint alpha = span.coverage;
                 if (alpha == 255) {
@@ -302,26 +307,31 @@ static bool paintSolidRuns(bool opaque, const QSpan *spans, int count, ProcessSp
                 }
             }
         };
-        if (!opaque && count >= 24576) {
+        if (strips || (!opaque && count >= 24576)) {
             // AA spans arrive in scan order. Partition only on row
             // boundaries so workers never touch the same destination.
             QAtomicInt next(0);
             runRasterBatch(8, [&] {
                 for (;;) {
                     const int part = next.fetchAndAddRelaxed(1);
-                    if (part >= 8)
+                    if (part >= (strips ? strips->size() : 8))
                         break;
+                    if (strips) {
+                        const auto &runs = strips->at(part);
+                        paint(runs.constData(), 0, runs.size());
+                        continue;
+                    }
                     int begin = part * count / 8;
                     int end = (part + 1) * count / 8;
                     while (begin && begin < count && spans[begin - 1].y == spans[begin].y)
                         ++begin;
                     while (end < count && spans[end - 1].y == spans[end].y)
                         ++end;
-                    paint(begin, end);
+                    paint(spans, begin, end);
                 }
             });
         } else {
-            paint(0, count);
+            paint(spans, 0, count);
         }
         return true;
     }
@@ -357,6 +367,7 @@ struct RasterCoverage
     QVector<int> contours;
     QByteArray tags;
     QVector<QSpan> spans;
+    RasterStrips strips;
     QVector<int> batchSizes;
     QVector<qreal> vertices;
     QVector<QPainterPath::ElementType> elements;
@@ -395,9 +406,20 @@ struct RasterCoverage
                 blend = brush->unclipped_blend;
         }
         // Keep a reference across callbacks, including reentrant paint devices.
-        if (paintSolidRuns(opaque, spans.constData(), spans.size(), blend, data, dx, dy))
+        if (paintSolidRuns(opaque, spans.constData(), spans.size(), blend, data, dx, dy,
+                           strips.isEmpty() ? nullptr : &strips))
             return;
-        const auto saved = spans;
+        // Other compositors and translated replays expect contiguous spans.
+        QVector<QSpan> buffer = spans;
+        if (!strips.isEmpty()) {
+            int count = 0;
+            for (const auto &strip : strips)
+                count += strip.size();
+            buffer.reserve(count);
+            for (const auto &strip : strips)
+                buffer += strip;
+        }
+        const auto &saved = buffer;
         if (!batchSizes.isEmpty()) {
             // Gradient and texture interpolation can restart at each callback.
             const auto sizes = batchSizes;
@@ -700,10 +722,16 @@ static bool changedArea(const RasterCoverage &old, const RasterCoverage &current
 
 // Replace only the affected columns. Both inputs are ordered by (y,x).
 // A run straddling the patch can contribute to both unchanged sides.
-static void replaceCoverage(const QRect &box, const QVector<QSpan> &previous, QVector<QSpan> &patch)
+static void replaceCoverage(const QRect &box, const QVector<QSpan> &previous,
+                            const QVector<QSpan> &patch, QVector<QSpan> &result)
 {
     const int left = box.left(), right = box.right() + 1;
-    QVector<QSpan> result(previous.size() + patch.size() + box.height());
+    // Growing geometrically can double the working set and evict a
+    // just-rendered page. Keep a little room for nearby edits instead.
+    const int capacity = previous.size() + patch.size() + box.height();
+    if (result.capacity() < capacity)
+        result.reserve(capacity + 128);
+    result.resize(capacity);
     auto *begin = result.data(), *out = begin;
     const auto *a = previous.constData(), *end = a + previous.size();
     const auto *b = patch.constData(), *stop = b + patch.size();
@@ -738,12 +766,17 @@ static void replaceCoverage(const QRect &box, const QVector<QSpan> &previous, QV
         out += end - a;
     }
     result.resize(int(out - begin));
-    patch.swap(result);
+}
+
+static QByteArray &rasterScratch()
+{
+    static thread_local QByteArray pool;
+    return pool;
 }
 
 // Each band has its own raster state. Only the caller may invoke the
 // paint engine's clip and blend callbacks. Assemble bands in scan order.
-static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSpan> &result,
+static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, RasterCoverage &entry,
                         const QVector<QSpan> &previous, bool patch)
 {
     struct Band {
@@ -763,8 +796,12 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
     };
     // Large polygons with few long edges have uneven scanline density.
     // Give the workers extra bands without repeating long path walks.
+    // Split long, densely subdivided contours into more jobs to balance
+    // work across rows. Halve the scratch space since each job is shorter.
+    const bool detailed = !patch && outline->n_contours <= 64 && outline->n_points >= 4096
+            && outline->n_points <= 16384 && bounds.width() <= 1536 && bounds.height() >= 256;
     const int count = patch && bounds.width() * bounds.height() <= 65536 ? 1
-            : outline->n_points <= 256 && bounds.height() >= 512 ? 8 : 4;
+            : (detailed || (outline->n_points <= 256 && bounds.height() >= 512)) ? 8 : 4;
     static thread_local Band bands[8];
     for (auto &band : bands) {
         band.failed = false;
@@ -776,22 +813,48 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
     QVarLengthArray<QT_FT_Vector, 512> points;
     QT_FT_Outline reduced;
     int contoursEnd[maxContours];
-    if (patch && outline->n_points >= 256 && outline->n_contours <= maxContours) {
-        // changedArea verified a polygonal outline. A chain entirely
+    const bool tile = !patch && bounds.width() <= 512 && bounds.height() <= 320
+            && outline->n_points >= 256 && outline->n_points <= 4096 && outline->n_contours <= maxContours;
+    const bool coldTile = tile && rasterScratch().isEmpty();
+    const bool polygonTile = tile && std::all_of(outline->tags, outline->tags + outline->n_points,
+                                                 [](char tag) { return tag == QT_FT_CURVE_TAG_ON; });
+    if (polygonTile || (patch && outline->n_points >= 256 && outline->n_contours <= maxContours)) {
+        // Only polygon edges can be collapsed. A chain entirely
         // outside one side of the patch contributes only net winding.
         // Keep its endpoints and all edges crossing the clip intact.
         points.resize(outline->n_points);
         const int l = bounds.left() * 64, r = (bounds.right() + 1) * 64;
+        const int t = bounds.top() * 64, b = (bounds.bottom() + 1) * 64;
+        const auto *src = outline->points;
+        const auto outside = [&](int i) {
+            return (src[i].x < l) | ((src[i].x >= r) << 1)
+                 | ((src[i].y < t) << 2) | ((src[i].y >= b) << 3);
+        };
         int n = 0, first = 0;
         for (int c = 0; c < outline->n_contours; ++c) {
             const int end = outline->contours[c];
-            const auto *src = outline->points;
-            for (int i = first; i <= end; ++i) {
-                if (i != first && i != end
-                    && ((src[i].x < l && src[i-1].x < l && src[i+1].x < l)
-                        || (src[i].x >= r && src[i-1].x >= r && src[i+1].x >= r)))
-                    continue;
-                points[n++] = src[i];
+            if (patch) {
+                // Edits already limit the vertical range. Most of the
+                // unchanged stroke lies to either side of the dirty box.
+                for (int i = first; i <= end; ++i) {
+                    if (i != first && i != end
+                        && ((src[i].x < l && src[i-1].x < l && src[i+1].x < l)
+                            || (src[i].x >= r && src[i-1].x >= r && src[i+1].x >= r)))
+                        continue;
+                    points[n++] = src[i];
+                }
+            } else {
+                // Compare with the last retained vertex. Skipping vertices
+                // based only on their original neighbors can cut a corner.
+                int retained = 0, current = outside(first);
+                for (int i = first; i <= end; ++i) {
+                    const int next = i < end ? outside(i + 1) : 0;
+                    if (!(retained & current & next)) {
+                        points[n++] = src[i];
+                        retained = current;
+                    }
+                    current = next;
+                }
             }
             contoursEnd[c] = n - 1;
             first = end + 1;
@@ -821,11 +884,60 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
     }
     auto *jobs = bands;
     QAtomicInt next(0);
-    runRasterBatch(count * 2, [&] {
+    // A small number of vertices can still cross each scanline many
+    // times. Estimate cell visits by the sum of the edge projections.
+    // Two rectangular perimeters cover most simple frames and holes.
+    bool sparse = count > 1 && outline->n_points < 128 && bounds.width() <= 2048;
+    if (sparse) {
+        qint64 budget = 4 * 64 * (bounds.width() + bounds.height());
+        int first = 0;
+        for (int c = 0; c < contours && budget >= 0; ++c) {
+            const int last = outline->contours[c];
+            auto p = outline->points[last];
+            for (int j = first; j <= last; ++j) {
+                const auto q = outline->points[j];
+                budget -= qAbs(qint64(q.x) - p.x) + qAbs(qint64(q.y) - p.y);
+                p = q;
+            }
+            first = last + 1;
+        }
+        sparse = budget >= 0;
+    }
+    // A compact pool reduces first-touch faults, but each extra strip
+    // walks the outline again. Keep full strips for dashed paths with
+    // many contours and for long paths that exceed the span budget.
+    const bool compact = !patch && contours <= maxContours && bounds.width() <= 1536
+                      && outline->n_points > 2048 && outline->n_points <= 49152 / 3;
+    // Disjoint shallow contours need few active edges per row. On a
+    // cold pool avoid starting extra workers for those outlines. Bound
+    // the total vertical travel too: a zigzag can cross each row many
+    // times even when its bounding box occupies only a narrow strip.
+    bool fewCrossings = false;
+    if (compact && trim && contours >= 4 && rasterScratch().isEmpty()) {
+        qint64 budget = qint64(12 * 64) * bounds.height();
+        int first = 0;
+        for (int c = 0; c < contours && budget >= 0; ++c) {
+            const int end = outline->contours[c];
+            auto y = outline->points[end].y;
+            for (int j = first; j <= end; ++j) {
+                const auto nextY = outline->points[j].y;
+                budget -= qAbs(qint64(nextY) - y);
+                y = nextY;
+            }
+            first = end + 1;
+        }
+        fewCrossings = budget >= 0;
+    }
+    // Avoid starting workers for a cold tile. On subsequent draws let
+    // one worker help without touching three additional raster pools.
+    runRasterBatch(sparse || coldTile ? 1 : count * 2, [&] {
         // The C rasterizer uses the pool as scratch, invokes only Band::append
         // and holds no pointers after returning. Keep a bounded pool per thread.
-        static thread_local QByteArray pool;
-        const int bytes = 1024 * 1024;
+        auto &pool = rasterScratch();
+        // Allow room for the raster worker in addition to 256 KiB of cells.
+        // A sparse perimeter needs cells only at the few crossings on each row.
+        const int bytes = detailed ? 144 * 1024 : (sparse || tile) ? 128 * 1024 : compact ? (256 + 16) * 1024
+                        : 1024 * 1024;
         for (;;) {
             const int job = next.fetchAndAddRelaxed(1);
             if (job >= count)
@@ -833,6 +945,10 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
             const int i = count == 8 ? (job & 1 ? 4 + job / 2 : 3 - job / 2) : job;
             const int y0 = bounds.y() + bounds.height() * i / count;
             const int y1 = bounds.y() + bounds.height() * (i + 1) / count;
+            // A band can emit several spans per vertex on curved strokes.
+            // Reserve once on a cold band instead of growing at every flush.
+            if ((compact || coldTile) && jobs[i].spans.capacity() < outline->n_points)
+                jobs[i].spans.reserve(outline->n_points * (detailed ? 2 : 3));
             QT_FT_Outline slice = *outline;
             int ends[maxContours];
             if (trim) {
@@ -853,7 +969,7 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
                     ends[j - first] = outline->contours[j] - offset;
                 slice.contours = ends;
             }
-            if (pool.isEmpty())
+            if (pool.size() < bytes + 15)
                 pool.resize(bytes + 15);
             QT_FT_Raster raster;
             if (qt_ft_grays_raster.raster_new(&raster)) {
@@ -865,7 +981,7 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
             QT_FT_Raster_Params params = {};
             params.source = &slice;
             params.flags = QT_FT_RASTER_FLAG_DIRECT | QT_FT_RASTER_FLAG_CLIP
-                         | QT_FT_RASTER_FLAG_AA | QT_FT_RASTER_FLAG_DENSE;
+                         | QT_FT_RASTER_FLAG_AA | (sparse ? 0 : QT_FT_RASTER_FLAG_DENSE);
             params.clip_box = { bounds.x(), y0, bounds.right() + 1, y1 };
             params.gray_spans = Band::append;
             params.user = jobs + i;
@@ -873,7 +989,7 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
                 jobs[i].failed = true;
             qt_ft_grays_raster.raster_done(raster);
         }
-    });
+    }, tile || fewCrossings ? 1 : 3);
     int size = 0;
     for (const auto &band : bands) {
         size += band.spans.size();
@@ -882,13 +998,32 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
         if (band.failed)
             return false;
     }
+    // A small patch already occupies a single buffer. Merge directly
+    // from that buffer without copying it into an intermediate vector.
+    if (patch && count == 1) {
+        replaceCoverage(bounds, previous, bands[0].spans, entry.spans);
+        return true;
+    }
     const auto before = [](const QSpan &span, int y) { return span.y < y; };
-    const auto begin = previous.cbegin(), end = previous.cend();
+    const auto begin = previous.cbegin(), end = patch ? begin : previous.cend();
     const auto head = std::lower_bound(begin, end, bounds.top(), before);
     const auto tail = std::lower_bound(head, end, bounds.bottom() + 1, before);
     size += int((head - begin) + (end - tail));
     if (size > 4 * 49152)
         return false;
+    // Large outlines exceed the incremental edit limit. Retain the
+    // complete scanline strips instead of copying all their spans just
+    // to partition them again for parallel blending.
+    if (detailed && outline->n_points > 8192 && size >= 32768) {
+        Q_ASSERT(count == 8 && previous.isEmpty());
+        auto &strips = entry.strips;
+        strips.resize(count);
+        for (int i = 0; i < count; ++i)
+            strips[i].swap(bands[i].spans);
+        return true;
+    }
+    QVector<QSpan> partial;
+    auto &result = patch ? partial : entry.spans;
     result.resize(size);
     auto *dst = result.data();
     if (head != begin) {
@@ -903,6 +1038,8 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSp
     }
     if (end != tail)
         memcpy(dst, tail, (end - tail) * sizeof(QSpan));
+    if (patch)
+        replaceCoverage(bounds, previous, partial, entry.spans);
     return true;
 }
 
@@ -1077,10 +1214,17 @@ static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path
             }
         }
     }
-    if (split && rasterBands(o, visible, entry.spans, patch ? QVector<QSpan>() : previous, patch)) {
-        if (patch)
-            replaceCoverage(visible, previous, entry.spans);
-        if (entry.spans.isEmpty())
+    if (patch) {
+        // Reuse the storage about to be evicted, never the entry being
+        // read. Clear its key before any potentially reentrant replay.
+        auto &oldest = pool.entries[pool.next & 7];
+        if (oldest.spans.capacity() <= 2 * previous.size() && oldest.spans.isDetached()) {
+            entry.spans.swap(oldest.spans);
+            oldest = RasterCoverage();
+        }
+    }
+    if (split && rasterBands(o, visible, entry, previous, patch)) {
+        if (entry.spans.isEmpty() && entry.strips.isEmpty())
             return;
         entry.replay(blend, data, 0, 0);
         recorder.spans.swap(entry.spans);
@@ -1095,7 +1239,8 @@ static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path
             recorder.spans.reserve(qMin(16384, o->n_points * 3));
         d->rasterize(o, RasterRecorder::record, static_cast<void *>(&recorder), nullptr);
     }
-    if (!recorder.overflow && !recorder.spans.isEmpty() && recorder.spans.size() <= 4 * 49152) {
+    if (!recorder.overflow && (!recorder.spans.isEmpty() || !entry.strips.isEmpty())
+        && recorder.spans.size() <= 4 * 49152) {
         entry.spans.swap(recorder.spans);
         pool.entries[pool.next++ & 7] = std::move(entry);
         // Evict large entries before the per-thread working set exceeds 3 MiB.
@@ -1105,6 +1250,8 @@ static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path
             bytes += item.points.capacity() * sizeof(QT_FT_Vector) + item.spans.capacity() * sizeof(QSpan)
                    + (item.contours.capacity() + item.batchSizes.capacity()) * sizeof(int) + item.tags.capacity()
                    + item.vertices.capacity() * sizeof(qreal) + item.elements.capacity() * sizeof(QPainterPath::ElementType);
+            for (const auto &strip : qAsConst(item.strips))
+                bytes += strip.capacity() * sizeof(QSpan);
             if (bytes > 3 * 1024 * 1024)
                 item = RasterCoverage();
         }
@@ -6031,6 +6178,129 @@ void QRasterPaintEngine::drawLines(const QLineF *lines, int lineCount)
 }
 
 
+template<typename Append>
+static void flattenArcQuad(QPointF a, QPointF b, QPointF c, const Append &add)
+{
+    const auto snap = [](qreal y) -> qreal { return qFloor(y * 4 + 0.5) * 0.25; };
+    const QPointF bend = a - b * 2 + c;
+    const auto x = qAbs(bend.x()), y = qAbs(bend.y());
+    const int steps = 2 * qMax(x, y) + qMin(x, y) >= 7.5 ? 4 : 2;
+    const qreal last = snap(c.y());
+    const QPointF slope = b - a;
+    a.setY(snap(a.y()));
+    QPointF prev = a;
+    add(a);
+    for (int i = 1; i < steps; ++i) {
+        const qreal t = qreal(i) / steps;
+        QPointF p = a + t * (2 * slope + t * bend);
+        const QPointF d = p - prev;
+        if (d.y() >= 2 && d.y() * 64 > qAbs(d.x())) {
+            const qreal yy = qMin(last, qreal(qFloor(p.y() + 0.5)));
+            p.rx() += (yy - p.y()) * d.x() / d.y();
+            p.setY(yy);
+        } else {
+            p.setY(qMin(last, snap(p.y())));
+        }
+        add(p);
+        prev = p;
+    }
+    add(QPointF(c.x(), last));
+}
+
+// Stroke regular open elliptical arcs directly in device space. As in
+// Skia's conic stroker, use tangent intersections on each half quadrant.
+// Fall back for tight offsets, overlapping caps or non-uniform transforms.
+bool qt_drawRasterArc(QPaintEngineEx *engine, const QRectF &rect, int start, int span)
+{
+    const auto *s = engine->state();
+    const auto &pen = s->pen;
+    const qreal scale = s->matrix.m11();
+    if (!(s->renderHints & QPainter::Antialiasing) || pen.style() != Qt::SolidLine
+        || pen.capStyle() != Qt::RoundCap || pen.isCosmetic() || pen.brush().style() != Qt::SolidPattern
+        || s->matrix.type() > QTransform::TxScale || scale != s->matrix.m22() || scale <= 0
+        || span < -320 * 16 || span > 320 * 16 || qAbs(span) < 20 * 16)
+        return false;
+    const auto box = s->matrix.mapRect(rect);
+    const qreal rx = box.width() / 2, ry = box.height() / 2;
+    const qreal minRadius = qMin(rx, ry), large = qMax(rx, ry), half = pen.widthF() * scale / 2;
+    // Device hairlines need the cosmetic stroker's coverage rules.
+    if (!(half > 0.5 && half * 6 <= minRadius && minRadius >= 8 && large + half <= 48
+          && large <= 1.5 * minRadius && qAbs(box.center().x()) < QT_RASTER_COORD_LIMIT - 48
+          && qAbs(box.center().y()) < QT_RASTER_COORD_LIMIT - 48))
+        return false;
+
+    struct Sample { QPointF point, normal; };
+    Sample arc[9];
+    constexpr int quarter = 90 * 16, eighth = quarter / 2;
+    const int quadrants = qAbs(span) / quarter;
+    const int remainder = qAbs(span) % quarter;
+    const int pieces = 2 * quadrants + (remainder + eighth - 1) / eighth;
+    const qreal radians = M_PI / (180 * 16);
+    const qreal angle = (start % (360 * 16)) * radians;
+    for (int i = 0; i <= pieces; ++i) {
+        const qreal offset = i <= 2 * quadrants ? i * eighth
+                : quadrants * quarter + qreal(remainder) * (i - 2 * quadrants) / (pieces - 2 * quadrants);
+        const qreal a = angle + offset * (span < 0 ? -radians : radians);
+        const qreal x = qCos(a), y = -qSin(a);
+        const QPointF n(ry * x, rx * y);
+        arc[i] = {box.center() + QPointF(rx * x, ry * y), n / qSqrt(QPointF::dotProduct(n, n))};
+    }
+    const auto chord = arc[pieces].point - arc[0].point;
+    // Keep the regular stroker when the caps dominate a short arc.
+    if (QPointF::dotProduct(chord, chord) <= 16 * half * half)
+        return false;
+
+    // Up to 16 side quadratics and four cap quadratics, each split
+    // at most once at a Y extremum, with at most five vertices per part.
+    QPointF points[200];
+    int count = 0;
+    const auto add = [&](QPointF p) {
+        Q_ASSERT(count < 200);
+        points[count++] = (p - QPointF(s->matrix.dx(), s->matrix.dy())) / scale;
+    };
+    const auto monotone = [&](QPointF a, QPointF b, QPointF c) {
+        if (a.y() <= c.y()) {
+            flattenArcQuad(a, b, c, add);
+        } else {
+            const int first = count;
+            flattenArcQuad(c, b, a, add);
+            std::reverse(points + first, points + count);
+        }
+    };
+    const auto quad = [&](QPointF a, QPointF b, QPointF c) {
+        if ((b.y() - a.y()) * (b.y() - c.y()) > 0) {
+            const qreal t = (a.y() - b.y()) / (a.y() - 2 * b.y() + c.y());
+            const QPointF u = a + t * (b - a), v = b + t * (c - b);
+            const QPointF m = u + t * (v - u);
+            monotone(a, u, m);
+            monotone(m, v, c);
+        } else {
+            monotone(a, b, c);
+        }
+    };
+    const auto tangent = [](QPointF n) { return QPointF(n.y(), -n.x()); };
+    for (int side : {1, -1}) {
+        int i = side > 0 ? 0 : pieces;
+        for (int j = 0; j < pieces; ++j, i += side) {
+            const auto &a = arc[i], &b = arc[i + side];
+            const QPointF u = a.point + side * half * a.normal;
+            const QPointF v = b.point + side * half * b.normal;
+            const auto d = tangent(a.normal);
+            const qreal k = QPointF::dotProduct(v - u, b.normal) / QPointF::dotProduct(d, b.normal);
+            quad(u, u + k * d, v);
+        }
+        const auto &end = arc[i];
+        const QPointF n = end.normal * (side * half);
+        const QPointF t = tangent(n) * (span > 0 ? 1 : -1);
+        quad(end.point + n, end.point + (n + t) * (M_SQRT2 - 0.5), end.point + t);
+        quad(end.point + t, end.point + (t - n) * (M_SQRT2 - 0.5), end.point - n);
+    }
+    QVectorPath path(reinterpret_cast<const qreal *>(points), count, nullptr,
+                     QVectorPath::PolygonHint | QVectorPath::ImplicitClose);
+    engine->fill(path, pen.brush());
+    return true;
+}
+
 // For small axis-aligned arcs the offset of a cubic followed by another
 // flattening pass introduces visible errors on both sides of a thin border.
 // Construct tangent quadratics at 45 degree intervals instead. As in Skia's
@@ -6074,32 +6344,7 @@ static bool drawArcBorder(QRasterPaintEngine *engine, const QRasterPaintEngineSt
         points[count] = (p - QPointF(s->matrix.dx(), s->matrix.dy())) / scale;
         types[count++] = QPainterPath::LineToElement;
     };
-    const auto snap = [](qreal y) -> qreal { return qFloor(y * 4 + 0.5) * 0.25; };
-    const auto quad = [&](QPointF a, QPointF b, QPointF c) {
-        const QPointF bend = a - b * 2 + c;
-        const auto x = qAbs(bend.x()), y = qAbs(bend.y());
-        const int steps = 2 * qMax(x, y) + qMin(x, y) >= 7.5 ? 4 : 2;
-        const qreal last = snap(c.y());
-        const QPointF slope = b - a;
-        a.setY(snap(a.y()));
-        QPointF prev = a;
-        add(a);
-        for (int i = 1; i < steps; ++i) {
-            const qreal t = qreal(i) / steps;
-            QPointF p = a + t * (2 * slope + t * bend);
-            const QPointF d = p - prev;
-            if (d.y() >= 2 && d.y() * 64 > qAbs(d.x())) {
-                const qreal yy = qMin(last, qreal(qFloor(p.y() + 0.5)));
-                p.rx() += (yy - p.y()) * d.x() / d.y();
-                p.setY(yy);
-            } else {
-                p.setY(qMin(last, snap(p.y())));
-            }
-            add(p);
-            prev = p;
-        }
-        add(QPointF(c.x(), last));
-    };
+    const auto quad = [&](QPointF a, QPointF b, QPointF c) { flattenArcQuad(a, b, c, add); };
     const qreal norm = qSqrt(rx * rx + ry * ry);
     for (qreal offset : { half, -half }) {
         const int begin = count;
@@ -6477,6 +6722,23 @@ void QRasterPaintEnginePrivate::rasterize(QT_FT_Outline *outline,
     uchar *rasterPoolBase = alignAddress(rasterPoolOnStack, 0xf);
     uchar *rasterPoolOnHeap = nullptr;
 
+    // The coverage recorder uses the same sparse area map as a band
+    // worker. Lend it the calling thread's pool, isolating nested paints
+    // that may be triggered by a span callback.
+    QByteArray scratch;
+    const bool reusePool = callback == RasterRecorder::record && outline->n_points >= 12
+            && (outline->n_points >= 32
+                || (outlineMapper && outlineMapper->outline() == outline
+                    && outlineMapper->controlPointRect.width() <= 64
+                    && outlineMapper->controlPointRect.height() <= 64));
+    if (reusePool) {
+        scratch.swap(rasterScratch());
+        rasterPoolSize = outline->n_points < 32 ? 65536 : 1024 * 1024;
+        if (scratch.size() < rasterPoolSize + 15)
+            scratch.resize(rasterPoolSize + 15);
+        rasterPoolBase = alignAddress(reinterpret_cast<uchar *>(scratch.data()), 0xf);
+    }
+
     qt_ft_grays_raster.raster_reset(*grayRaster.data(), rasterPoolBase, rasterPoolSize);
 
     void *data = userData;
@@ -6490,7 +6752,7 @@ void QRasterPaintEnginePrivate::rasterize(QT_FT_Outline *outline,
     rasterParams.target = nullptr;
     rasterParams.source = outline;
     rasterParams.flags = QT_FT_RASTER_FLAG_CLIP;
-    if (outline->n_points >= 32)
+    if (outline->n_points >= 32 || reusePool)
         rasterParams.flags |= QT_FT_RASTER_FLAG_DENSE;
 #ifdef Q_OS_WIN
     if (rasterBuffer->textOutlineMask)
@@ -6541,6 +6803,8 @@ void QRasterPaintEnginePrivate::rasterize(QT_FT_Outline *outline,
     }
 
     free(rasterPoolOnHeap);
+    if (reusePool)
+        scratch.swap(rasterScratch());
 }
 
 void QRasterPaintEnginePrivate::recalculateFastImages()

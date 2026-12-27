@@ -697,6 +697,56 @@ void QStroker::joinPoints(qfixed focal_x, qfixed focal_y, const QLineF &nextLine
 
 static constexpr int MaxOffsetSegments = 16;
 
+// QPainterPath::quadTo elevates a quadratic to a cubic. For tight turns,
+// intersect the displaced tangents on each half, as in Skia's quad stroker.
+// Validate the offset along the midpoint normal, not at equal parameters.
+static bool offsetQuadratic(const QBezier &curve, QBezier *out, qreal offset, qreal threshold)
+{
+    const QPointF p = curve.pt1(), q = curve.pt4();
+    const QPointF c = (3 * curve.pt2() - p) * 0.5;
+    const QPointF other = (3 * curve.pt3() - q) * 0.5;
+    if (c != other || (c - other).manhattanLength() > threshold * 0.001
+        || offset <= 0 || threshold <= 0)
+        return false;
+    const auto dot = QPointF::dotProduct;
+    const QPointF u = c - p, v = q - c;
+    if (dot(u, v) >= 0 || dot(u + v, u + v) <= 4 * offset * offset)
+        return false;
+    const auto cross = [](QPointF a, QPointF b) { return a.x() * b.y() - a.y() * b.x(); };
+    const auto normal = [=](QPointF d) {
+        return QPointF(d.y(), -d.x()) * (offset / qSqrt(dot(d, d)));
+    };
+    const auto project = [&](QPointF a, QPointF b, QPointF e, QBezier *dst) {
+        const auto ab = b - a, be = e - b;
+        const qreal det = cross(ab, be);
+        if (dot(ab, be) < 0 || qFuzzyIsNull(det))
+            return false;
+        const auto start = a + normal(ab), end = e + normal(be);
+        const qreal t = cross(end - start, be) / det;
+        const qreal back = cross(ab, end - start) / det;
+        if (!(t > 0 && t < 2 && back > 0 && back < 2))
+            return false;
+        const QPointF control = start + t * ab;
+        const auto dir = e - a;
+        const auto target = (a + 2 * b + e) * 0.25 + normal(dir);
+        const qreal f = dot(start - target, dir), g = dot(control - target, dir);
+        const qreal h = dot(end - target, dir);
+        if (!(f < 0 && h > 0))
+            return false;
+        const qreal s = -f / (g - f + qSqrt(g * g - f * h));
+        const qreal r = 1 - s;
+        const auto error = start * (r * r) + control * (2 * s * r) + end * (s * s) - target;
+        const qreal limit = threshold * 2 * qMin(r, s);
+        if (!(s > 0 && s < 1 && dot(error, error) <= limit * limit))
+            return false;
+        *dst = QBezier::fromPoints(start, (start + 2 * control) / 3,
+                                   (end + 2 * control) / 3, end);
+        return true;
+    };
+    const QPointF mid = (p + 2 * c + q) * 0.25;
+    return project(p, (p + c) * 0.5, mid, out) && project(mid, (q + c) * 0.5, q, out + 1);
+}
+
 // Retain subdivided offsets locally. Neighbouring curves are independent:
 // moving a control point invalidates only its cubic and its joins. This
 // caches the geometry before mapping, clipping or painting.
@@ -705,9 +755,11 @@ static int offsetSegments(const QBezier &curve, QBezier *out, qreal offset, qrea
     struct Entry {
         QBezier input, segments[MaxOffsetSegments];
         qreal offset, threshold;
-        int count = 0;
+        int count;
     };
     struct Cache {
+        // Zero is an empty slot. Only touch an entry when it is first
+        // populated, rather than faulting in the whole ring on first use.
         Entry entries[128];
         quint8 index[4096] = {};
         unsigned next = 0;
@@ -717,27 +769,28 @@ static int offsetSegments(const QBezier &curve, QBezier *out, qreal offset, qrea
     // is harmless because every hit requires an exact geometry match.
     const uint hash = qHashBits(&curve, sizeof(curve), 1);
     const uint slot = (hash * 2654435769u) >> 20;
-    if (cache) {
-        const auto &entry = cache->entries[cache->index[slot]];
-        if (entry.count && entry.offset == offset && entry.threshold == threshold
+    if (cache && cache->index[slot]) {
+        const auto &entry = cache->entries[cache->index[slot] - 1];
+        if (entry.offset == offset && entry.threshold == threshold
             && !memcmp(&entry.input, &curve, sizeof(curve))) {
             memcpy(out, entry.segments, entry.count * sizeof(QBezier));
             return entry.count;
         }
     }
-    const int n = curve.shifted(out, MaxOffsetSegments, offset, threshold);
+    const int n = offsetQuadratic(curve, out, offset, threshold) ? 2
+                : curve.shifted(out, MaxOffsetSegments, offset, threshold);
     // Allocate only for curves expensive enough to require subdivision.
     if (n >= 2) {
         if (!cache)
             cache.reset(new Cache);
         const quint8 index = quint8(cache->next++ & 127);
-        cache->index[slot] = index;
         auto &entry = cache->entries[index];
         entry.input = curve;
         entry.offset = offset;
         entry.threshold = threshold;
         memcpy(entry.segments, out, n * sizeof(QBezier));
         entry.count = n;
+        cache->index[slot] = index + 1;
     }
     return n;
 }
