@@ -842,6 +842,98 @@ void QT_FASTCALL comp_func_solid_SourceOver_neon(uint *destPixels, int length, u
     }
 }
 
+#if defined(Q_PROCESSOR_ARM_64) && Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+extern void QT_FASTCALL comp_func_DestinationIn(uint *, const uint *, int, uint);
+extern void QT_FASTCALL comp_func_DestinationOut(uint *, const uint *, int, uint);
+extern void QT_FASTCALL comp_func_Multiply(uint *, const uint *, int, uint);
+extern void QT_FASTCALL comp_func_Screen(uint *, const uint *, int, uint);
+
+namespace {
+// Fuse the shift/add and rounding narrow, keeping qt_div_255's order of operations.
+inline uint8x8_t divideBy255(uint16x8_t product)
+{
+    return vrshrn_n_u16(vsraq_n_u16(product, product, 8), 8);
+}
+
+inline uint8x16_t multiplyBytes(uint8x16_t a, uint8x16_t b)
+{
+    return vcombine_u8(divideBy255(vmull_u8(vget_low_u8(a), vget_low_u8(b))),
+                       divideBy255(vmull_high_u8(a, b)));
+}
+
+template<bool inverse, bool partial>
+void applyMask(uint *dst, const uint *src, int length, uint opacity)
+{
+    const uint8x16_t alpha = {3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15};
+    int i = 0;
+    for (; i <= length - 4; i += 4) {
+        uint8x16_t mask = vqtbl1q_u8(vreinterpretq_u8_u32(vld1q_u32(src + i)), alpha);
+        if (inverse)
+            mask = vmvnq_u8(mask);
+        // Coverage interpolates the mask with 255 before multiplying the destination.
+        if (partial)
+            mask = vaddq_u8(multiplyBytes(mask, vdupq_n_u8(opacity)), vdupq_n_u8(255 - opacity));
+        const auto d = vreinterpretq_u8_u32(vld1q_u32(dst + i));
+        vst1q_u32(dst + i, vreinterpretq_u32_u8(multiplyBytes(d, mask)));
+    }
+    if (i < length)
+        (inverse ? comp_func_DestinationOut : comp_func_DestinationIn)(dst + i, src + i, length - i, opacity);
+}
+}
+
+void QT_FASTCALL comp_func_DestinationIn_neon(uint *dst, const uint *src, int length, uint opacity)
+{
+    if (opacity == 255)
+        applyMask<false, false>(dst, src, length, opacity);
+    else
+        applyMask<false, true>(dst, src, length, opacity);
+}
+
+void QT_FASTCALL comp_func_DestinationOut_neon(uint *dst, const uint *src, int length, uint opacity)
+{
+    if (opacity == 255)
+        applyMask<true, false>(dst, src, length, opacity);
+    else
+        applyMask<true, true>(dst, src, length, opacity);
+}
+
+void QT_FASTCALL comp_func_Screen_neon(uint *dst, const uint *src, int length, uint opacity)
+{
+    int i = 0;
+    if (opacity == 255) {
+        for (; i <= length - 4; i += 4) {
+            const auto s = vmvnq_u8(vreinterpretq_u8_u32(vld1q_u32(src + i)));
+            const auto d = vmvnq_u8(vreinterpretq_u8_u32(vld1q_u32(dst + i)));
+            vst1q_u32(dst + i, vreinterpretq_u32_u8(vmvnq_u8(multiplyBytes(d, s))));
+        }
+    }
+    if (i < length)
+        comp_func_Screen(dst + i, src + i, length - i, opacity);
+}
+
+void QT_FASTCALL comp_func_Multiply_neon(uint *dst, const uint *src, int length, uint opacity)
+{
+    int i = 0;
+    if (opacity == 255) {
+        for (; i <= length - 8; i += 8) {
+            const auto s = vld4_u8(reinterpret_cast<const uchar *>(src + i));
+            auto d = vld4_u8(reinterpret_cast<const uchar *>(dst + i));
+            const auto invS = vmvn_u8(s.val[3]);
+            const auto invD = vmvn_u8(d.val[3]);
+            for (int c = 0; c < 3; ++c) {
+                auto sum = vmull_u8(s.val[c], d.val[c]);
+                sum = vmlal_u8(sum, s.val[c], invD);
+                d.val[c] = divideBy255(vmlal_u8(sum, d.val[c], invS));
+            }
+            d.val[3] = vmvn_u8(divideBy255(vmull_u8(invS, invD)));
+            vst4_u8(reinterpret_cast<uchar *>(dst + i), d);
+        }
+    }
+    if (i < length)
+        comp_func_Multiply(dst + i, src + i, length - i, opacity);
+}
+#endif
+
 void QT_FASTCALL comp_func_Plus_neon(uint *dst, const uint *src, int length, uint const_alpha)
 {
     if (const_alpha == 255) {

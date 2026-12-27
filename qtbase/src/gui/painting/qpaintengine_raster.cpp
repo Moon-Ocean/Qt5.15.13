@@ -75,6 +75,10 @@
 
 #include "qpaintengine_raster_p.h"
 #include "qrasternodecache_p.h"
+#ifdef Q_OS_MACOS
+#include "qcoregraphics_p.h"
+#include <QtCore/qscopedvaluerollback.h>
+#endif
 #ifdef Q_OS_WIN
 #include "qwindowsglyphbatch_p.h"
 #endif
@@ -2258,6 +2262,14 @@ void QRasterPaintEnginePrivate::blitImage(const QPointF &pt,
     uint *dst = reinterpret_cast<uint *>(rasterBuffer->buffer() + x * dstSize + y * dstBPL);
 
     const int len = iw * (qt_depthForFormat(rasterBuffer->format) >> 3);
+#if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM_64)
+    // A single contiguous copy avoids waking the raster workers on Apple Silicon.
+    if (dstBPL == len && srcBPL == len
+            && separateBuffers(rasterBuffer.data(), img.constBits(), srcBPL, img.height())) {
+        memcpy(dst, src, size_t(len) * ih);
+        return;
+    }
+#endif
     const auto copy = [=](int first, int rows) {
         for (int i = first; i < first + rows; ++i)
             memcpy(reinterpret_cast<uchar *>(dst) + i * dstBPL,
@@ -2647,6 +2659,13 @@ static inline void fillOpaqueRows(QRasterBuffer *rb, int x, int y, int width, in
         return;
     }
 #endif
+#if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM_64)
+    if (width >= 256) {
+        for (int row = y; row < y + height; ++row)
+            memset_pattern4(rb->scanLine(row) + x * 4, &color, size_t(width) * 4);
+        return;
+    }
+#endif
     for (int row = y; row < y + height; ++row)
         fillRun(reinterpret_cast<uint *>(rb->scanLine(row)) + x, color, width);
 }
@@ -2739,7 +2758,13 @@ static void fillRect_normalized(const QRect &r, QSpanData *data,
                                || (mode == QPainter::CompositionMode_SourceOver
                                    && data->solidColor.isOpaque())))
         {
-            if (qint64(width) * height >= 1024 * 1024 && height >= 64
+#if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM_64)
+            // Keep 1080p and 1440p fills on the calling thread.
+            constexpr int parallelThreshold = 4096 * 1024;
+#else
+            constexpr int parallelThreshold = 1024 * 1024;
+#endif
+            if (qint64(width) * height >= parallelThreshold && height >= 64
                 && data->rasterBuffer->format == QImage::Format_ARGB32_Premultiplied) {
                 rasterRows(height, [=](int row, int n) {
                     data->fillRect(data->rasterBuffer, x1, y1 + row, width, n, data->solidColor);
@@ -5618,6 +5643,44 @@ extern "C" Q_GUI_EXPORT bool qt_pixpin_fillingDarkInkCache()
 }
 #endif
 
+#ifdef Q_OS_MACOS
+namespace {
+// CoreText quantizes subpixel positions differently at each device scale.
+struct RasterGlyphAtlas : QImageTextureGlyphCache
+{
+    using QImageTextureGlyphCache::QImageTextureGlyphCache;
+    int phaseCount = 0;
+};
+
+// Bound large and rotated masks separately from the regular, growing glyph atlas.
+// QFontEngine retains at most four linear transforms per context.
+struct CoreTextMasks : QFontEngineGlyphCache
+{
+    explicit CoreTextMasks(const QTransform &matrix)
+        : QFontEngineGlyphCache(QFontEngine::Format_A8, matrix), rasterizer(matrix) {}
+
+    QMacGlyphRasterizer rasterizer;
+    QCache<quint64, QImage> masks{2 * 1024 * 1024};
+};
+
+bool useCoreTextMasks(QFontEngine *engine, const QTransform &m)
+{
+    if (engine->type() != QFontEngine::Mac || engine->glyphFormat != QFontEngine::Format_A8
+            || m.type() > QTransform::TxRotate || !qFuzzyCompare(m.m11(), m.m22())
+            || !qFuzzyCompare(m.m12(), -m.m21()) || !m.isInvertible())
+        return false;
+    const qreal size = engine->fontDef.pixelSize;
+    const qreal area = size * size * m.determinant();
+    if (m.type() != QTransform::TxRotate && (area <= 64 * 64 || m.m11() <= 0))
+        return false;
+    static const bool useDefaultLimit = !qEnvironmentVariableIsSet("QT_MAX_CACHED_GLYPH_SIZE");
+    return useDefaultLimit && area > 0 && area <= 192 * 192 && !engine->synthesized()
+            && (engine->fontDef.stretch == 0 || engine->fontDef.stretch == 100)
+            && !(engine->fontDef.styleStrategy & QFont::NoAntialias) && engine->handle();
+}
+}
+#endif
+
 /*!
     \internal
 */
@@ -5626,6 +5689,43 @@ bool QRasterPaintEngine::drawCachedGlyphs(int numGlyphs, const glyph_t *glyphs,
 {
     Q_D(QRasterPaintEngine);
     QRasterPaintEngineState *s = state();
+
+#ifdef Q_OS_MACOS
+    if (useCoreTextMasks(fontEngine, s->matrix)) {
+        static const char coreTextContext = 0;
+        auto *cache = static_cast<CoreTextMasks *>(
+                fontEngine->glyphCache(&coreTextContext, QFontEngine::Format_A8, s->matrix));
+        if (!cache) {
+            cache = new CoreTextMasks(s->matrix);
+            fontEngine->setGlyphCache(&coreTextContext, cache);
+        }
+        const auto font = fontEngine->handle();
+        const bool rotated = s->matrix.type() == QTransform::TxRotate;
+        for (int i = 0; i < numGlyphs; ++i) {
+            // Round to the nearest quarter pixel, including carry into the next pixel.
+            const QFixed x = positions[i].x + QFixed::fromFixed(8);
+            const QFixed y = positions[i].y + QFixed::fromFixed(rotated ? 8 : 32);
+            const int phaseX = (x.value() & 63) >> 4;
+            const int phaseY = rotated ? (y.value() & 63) >> 4 : 0;
+            const quint64 key = (quint64(glyphs[i]) << 4) | (phaseY << 2) | phaseX;
+            const QImage *mask = cache->masks.object(key);
+            QImage generated;
+            if (!mask) {
+                generated = cache->rasterizer.mask(font, glyphs[i], QPointF(phaseX * 0.25, phaseY * 0.25));
+                const auto cost = generated.sizeInBytes() + 128;
+                if (cost <= cache->masks.maxCost())
+                    cache->masks.insert(key, new QImage(generated), int(cost));
+                mask = &generated;
+            }
+            if (!mask->isNull()) {
+                const QPoint pos = QPoint(qFloor(x), qFloor(y)) + mask->offset();
+                alphaPenBlt(mask->constBits(), mask->bytesPerLine(), 8, pos.x(), pos.y(),
+                            mask->width(), mask->height(), false);
+            }
+        }
+        return true;
+    }
+#endif
 
     if (fontEngine->hasInternalCaching()) {
         QFontEngine::GlyphFormat neededFormat =
@@ -5711,14 +5811,28 @@ bool QRasterPaintEngine::drawCachedGlyphs(int numGlyphs, const glyph_t *glyphs,
                 cacheContext = &darkInkCache;
         }
 #endif
-        QImageTextureGlyphCache *cache =
-            static_cast<QImageTextureGlyphCache *>(fontEngine->glyphCache(cacheContext, glyphFormat, s->matrix, QColor(s->penData.solidColor)));
+#ifdef Q_OS_MACOS
+        static const char atlasContext = 0;
+        cacheContext = &atlasContext;
+#else
+        using RasterGlyphAtlas = QImageTextureGlyphCache;
+#endif
+        auto *cache = static_cast<RasterGlyphAtlas *>(
+                fontEngine->glyphCache(cacheContext, glyphFormat, s->matrix, QColor(s->penData.solidColor)));
         if (!cache) {
-            cache = new QImageTextureGlyphCache(glyphFormat, s->matrix, QColor(s->penData.solidColor));
+            cache = new RasterGlyphAtlas(glyphFormat, s->matrix, QColor(s->penData.solidColor));
             fontEngine->setGlyphCache(cacheContext, cache);
         }
 
+#ifdef Q_OS_MACOS
+        // Both populate() and the lookup below consult the engine's phase count.
+        // Keep it local to this transform without changing QFontEngine's ABI.
+        QScopedValueRollback<int> restoreCount(fontEngine->m_subPixelPositionCount, cache->phaseCount);
+#endif
         cache->populate(fontEngine, numGlyphs, glyphs, positions);
+#ifdef Q_OS_MACOS
+        cache->phaseCount = fontEngine->m_subPixelPositionCount;
+#endif
         {
 #ifdef Q_OS_WIN
             QScopedValueRollback<const void *> scope(currentInkCache, cacheContext);
@@ -6468,6 +6582,11 @@ bool QRasterPaintEngine::shouldDrawCachedGlyphs(QFontEngine *fontEngine, const Q
     // The raster engine does not support projected cached glyph drawing
     if (m.type() >= QTransform::TxProject)
         return false;
+
+#ifdef Q_OS_MACOS
+    if (useCoreTextMasks(fontEngine, m))
+        return true;
+#endif
 
     // The font engine might not support filling the glyph cache
     // with the given transform applied, in which case we need to

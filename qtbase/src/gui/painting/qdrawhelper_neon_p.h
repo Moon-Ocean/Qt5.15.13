@@ -136,6 +136,12 @@ void QT_FASTCALL qt_destStoreRGB16_neon(QRasterBuffer *rasterBuffer,
 
 void QT_FASTCALL comp_func_solid_SourceOver_neon(uint *destPixels, int length, uint color, uint const_alpha);
 void QT_FASTCALL comp_func_Plus_neon(uint *dst, const uint *src, int length, uint const_alpha);
+#if defined(Q_PROCESSOR_ARM_64) && Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+void QT_FASTCALL comp_func_DestinationIn_neon(uint *dst, const uint *src, int length, uint const_alpha);
+void QT_FASTCALL comp_func_DestinationOut_neon(uint *dst, const uint *src, int length, uint const_alpha);
+void QT_FASTCALL comp_func_Screen_neon(uint *dst, const uint *src, int length, uint const_alpha);
+void QT_FASTCALL comp_func_Multiply_neon(uint *dst, const uint *src, int length, uint const_alpha);
+#endif
 
 const uint * QT_FASTCALL qt_fetchUntransformed_888_neon(uint *buffer, const Operator *, const QSpanData *data,
                                                        int y, int x, int length);

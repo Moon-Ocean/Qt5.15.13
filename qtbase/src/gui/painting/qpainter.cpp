@@ -5611,7 +5611,8 @@ void QPainter::drawGlyphRun(const QPointF &position, const QGlyphRun &glyphRun)
 
     const auto &matrix = d->state->matrix;
     if (engineRequiresPretransformedGlyphPositions && d->engine->type() == QPaintEngine::Raster
-            && fontD->fontEngine->type() == QFontEngine::DirectWrite) {
+            && (fontD->fontEngine->type() == QFontEngine::DirectWrite
+                || fontD->fontEngine->type() == QFontEngine::Mac)) {
         // Truncating a negative coordinate towards zero shifts its phase
         // when the same run crosses the device origin. Keep the fractional
         // position invariant under integer device translations.

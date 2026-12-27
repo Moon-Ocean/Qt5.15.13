@@ -55,6 +55,7 @@
 
 #include <QtGui/private/qtguiglobal_p.h>
 #include <QtGui/qregion.h>
+#include <QtGui/qimage.h>
 #include <QtGui/qpalette.h>
 
 #include <CoreGraphics/CoreGraphics.h>
@@ -65,6 +66,21 @@
 #endif
 
 QT_BEGIN_NAMESPACE
+
+#ifdef Q_OS_MACOS
+class QMacGlyphRasterizer
+{
+public:
+    explicit QMacGlyphRasterizer(const QTransform &matrix);
+    QImage mask(Qt::HANDLE font, quint32 glyph, const QPointF &phase);
+
+private:
+    const CGAffineTransform linear;
+    const CGAffineTransform inverse;
+    QImage surface;
+    QCFType<CGContextRef> context;
+};
+#endif
 
 Q_GUI_EXPORT CGBitmapInfo qt_mac_bitmapInfoForImage(const QImage &image);
 

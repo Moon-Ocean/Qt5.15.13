@@ -7419,6 +7419,12 @@ static void qInitDrawhelperFunctions()
     qt_functionForMode_C[QPainter::CompositionMode_SourceOver] = qt_blend_argb32_on_argb32_scanline_neon;
     qt_functionForModeSolid_C[QPainter::CompositionMode_SourceOver] = comp_func_solid_SourceOver_neon;
     qt_functionForMode_C[QPainter::CompositionMode_Plus] = comp_func_Plus_neon;
+#if defined(Q_PROCESSOR_ARM_64) && Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+    qt_functionForMode_C[QPainter::CompositionMode_DestinationIn] = comp_func_DestinationIn_neon;
+    qt_functionForMode_C[QPainter::CompositionMode_DestinationOut] = comp_func_DestinationOut_neon;
+    qt_functionForMode_C[QPainter::CompositionMode_Screen] = comp_func_Screen_neon;
+    qt_functionForMode_C[QPainter::CompositionMode_Multiply] = comp_func_Multiply_neon;
+#endif
 
     extern const uint * QT_FASTCALL qt_fetch_radial_gradient_neon(uint *buffer, const Operator *op, const QSpanData *data,
                                                                   int y, int x, int length);

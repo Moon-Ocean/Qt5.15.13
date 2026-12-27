@@ -51,6 +51,78 @@ QT_USE_NAMESPACE
 
 QT_BEGIN_NAMESPACE
 
+#ifdef Q_OS_MACOS
+QMacGlyphRasterizer::QMacGlyphRasterizer(const QTransform &matrix)
+    : linear(CGAffineTransformMake(matrix.m11(), -matrix.m12(), -matrix.m21(), matrix.m22(), 0, 0)),
+      inverse(CGAffineTransformInvert(linear))
+{
+}
+
+// Return coverage relative to the integer device origin. The glyph position has
+// already been transformed by the painter, so only rotate and scale the ink.
+QImage QMacGlyphRasterizer::mask(Qt::HANDLE font, quint32 glyph, const QPointF &phase)
+{
+    CTFontRef face = static_cast<CTFontRef>(font);
+    const CGGlyph index = CGGlyph(glyph);
+    if (index != glyph)
+        return {};
+    const auto ink = CTFontGetBoundingRectsForGlyphs(face, kCTFontOrientationHorizontal, &index, nullptr, 1);
+    if (CGRectIsEmpty(ink) || CGRectIsInfinite(ink))
+        return {};
+    const auto bounds = CGRectApplyAffineTransform(ink, linear);
+    const QRectF rect(CGRectGetMinX(bounds), -CGRectGetMaxY(bounds), bounds.size.width, bounds.size.height);
+    if (!QRectF(-4096, -4096, 8192, 8192).contains(rect))
+        return {};
+    const QRect box = rect.translated(phase).toAlignedRect().adjusted(-1, -1, 1, 1);
+    // Reuse a bitmap for the whole run. CoreText only applies font smoothing
+    // to colour surfaces. Anchor the glyph at the bottom left of the bitmap.
+    if (!context || surface.width() < box.width() || surface.height() < box.height()) {
+        const int w = qMax(surface.width(), (box.width() + 31) & ~31);
+        const int h = qMax(surface.height(), (box.height() + 31) & ~31);
+        context = nullptr;
+        surface = QImage(w, h, QImage::Format_RGB32);
+        if (surface.isNull())
+            return {};
+        QCFType<CGColorSpaceRef> space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        context = CGBitmapContextCreate(surface.bits(), w, h, 8, surface.bytesPerLine(), space,
+                                        qt_mac_bitmapInfoForImage(surface));
+        if (!context)
+            return {};
+        CGContextSetAllowsFontSubpixelQuantization(context, false);
+        CGContextSetShouldSubpixelQuantizeFonts(context, false);
+        CGContextSetAllowsFontSubpixelPositioning(context, true);
+        CGContextSetShouldSubpixelPositionFonts(context, true);
+        CGContextSetShouldSmoothFonts(context, true);
+        CGContextSetGrayFillColor(context, 0, 1);
+        CGContextSetTextMatrix(context, linear);
+    }
+    const int stride = surface.bytesPerLine();
+    auto *bits = surface.scanLine(surface.height() - box.height());
+    for (int y = 0; y < box.height(); ++y)
+        memset(bits + y * stride, 0xff, box.width() * 4);
+    // CoreText applies the text matrix to the baseline position as well.
+    const CGPoint device = CGPointMake(phase.x() - box.x(), box.y() + box.height() - phase.y());
+    const CGPoint origin = CGPointApplyAffineTransform(device, inverse);
+    CTFontDrawGlyphs(face, &index, &origin, 1, context);
+    QImage mask(box.size(), QImage::Format_Alpha8);
+    if (mask.isNull())
+        return {};
+    for (int y = 0; y < mask.height(); ++y) {
+        const auto *src = reinterpret_cast<const QRgb *>(bits + y * stride);
+        uchar *dst = mask.scanLine(y);
+        for (int x = 0; x < mask.width(); ++x)
+            dst[x] = 255 - qGreen(src[x]);
+    }
+    // Avoid retaining an oversized scratch bitmap for an unusually wide glyph.
+    if (surface.sizeInBytes() > 1024 * 1024) {
+        context = nullptr;
+        surface = QImage();
+    }
+    mask.setOffset(box.topLeft());
+    return mask;
+}
+#endif
+
 // ---------------------- Images ----------------------
 
 CGBitmapInfo qt_mac_bitmapInfoForImage(const QImage &image)
