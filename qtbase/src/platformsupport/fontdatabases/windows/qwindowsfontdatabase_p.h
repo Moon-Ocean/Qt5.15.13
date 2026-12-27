@@ -98,7 +98,10 @@ public:
 
     void ensureFamilyPopulated(const QString &familyName);
 
+    QFontEngineMulti *fontEngineMulti(QFontEngine *engine, QChar::Script script) override;
     void populateFontDatabase() override;
+    void invalidate() override;
+    QString resolveFontFamilyAlias(const QString &family) const override;
     bool populateFamilyAliases(const QString &missingFamily) override;
     void populateFamily(const QString &familyName) override;
     QFontEngine *fontEngine(const QFontDef &fontDef, void *handle) override;
@@ -118,7 +121,8 @@ public:
 
     static QFontEngine *createEngine(const QFontDef &request, const QString &faceName,
                                      int dpi,
-                                     const QSharedPointer<QWindowsFontEngineData> &data);
+                                     const QSharedPointer<QWindowsFontEngineData> &data,
+                                     QWindowsFontDatabase *database = nullptr);
 
     static HFONT systemFont();
     static QFont LOGFONT_to_QFont(const LOGFONT& lf, int verticalDPI = 0);
@@ -126,8 +130,10 @@ public:
     static qreal fontSmoothingGamma();
     static LOGFONT fontDefToLOGFONT(const QFontDef &fontDef, const QString &faceName);
 
-    static QStringList extraTryFontsForFamily(const QString &family);
+    static QStringList extraTryFontsForFamily(const QString &family, bool installedOnly = true);
     static QString familyForStyleHint(QFont::StyleHint styleHint);
+    static QStringList preferredFallbacks(QPlatformFontDatabase *, const QString &, QFont::StyleHint, QChar::Script);
+    static QStringList missingFamilyFallbacks(QPlatformFontDatabase *, const QString &, QFont::StyleHint);
 
     static int defaultVerticalDPI();
     static void setDefaultVerticalDPI(int d);
@@ -136,6 +142,15 @@ public:
     static unsigned fontOptions();
 
 private:
+    struct Coverage;
+    class MultiEngine;
+    QSharedPointer<Coverage> m_coverage;
+    void resetFamilyCache();
+    bool isMissingFamily(const QString &name) const;
+    QStringList preferredFamilies(const QString &family, QFont::StyleHint hint, QChar::Script script) const;
+    struct FamilyCache;
+    mutable QScopedPointer<FamilyCache> m_familyCache;
+    void prepareFamilies(const QStringList &families) const;
     void removeApplicationFonts();
     void addDefaultEUDCFont();
 
@@ -156,6 +171,11 @@ private:
     static unsigned m_fontOptions;
     QStringList m_eudcFonts;
     bool m_hasPopulatedAliases = false;
+    mutable QStringList m_pendingAliases;
+#ifndef QT_NO_DIRECTWRITE
+    struct FaceCache;
+    QScopedPointer<FaceCache> m_faces;
+#endif
 };
 
 #ifndef QT_NO_DEBUG_STREAM

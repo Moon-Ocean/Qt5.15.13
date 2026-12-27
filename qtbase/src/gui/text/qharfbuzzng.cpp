@@ -470,8 +470,40 @@ _hb_qt_get_font_h_extents(hb_font_t * /*font*/, void *font_data,
     return true;
 }
 
+// Qt owns this data for the lifetime of one hb_font_t. The exported
+// font callbacks also accept externally created fonts without a cache.
+#if defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+struct FontMetricsCache
+{
+    FontMetricsCache()
+    {
+        static QAtomicInteger<quint64> next(1);
+        serial = next.fetchAndAddRelaxed(1);
+    }
+
+    quint64 serial;
+    QAtomicInteger<quint64> cmap[128];
+    QAtomicInteger<quint64> widths[128];
+};
+static hb_user_data_key_t metricsKey;
+static FontMetricsCache *metricsFor(hb_font_t *font)
+{
+    return static_cast<FontMetricsCache *>(hb_font_get_user_data(font, &metricsKey));
+}
+
+// The address of a destroyed font can be reused even without a database change.
+quint64 qt_shapeFontId(QFontEngine *engine)
+{
+    if (auto *font = hb_qt_font_get_for_engine(engine)) {
+        if (auto *cache = metricsFor(font))
+            return cache->serial;
+    }
+    return 0;
+}
+#endif
+
 static hb_bool_t
-_hb_qt_font_get_nominal_glyph(hb_font_t * /*font*/, void *font_data,
+_hb_qt_font_get_nominal_glyph(hb_font_t *font, void *font_data,
                               hb_codepoint_t unicode,
                               hb_codepoint_t *glyph,
                               void * /*user_data*/)
@@ -479,8 +511,23 @@ _hb_qt_font_get_nominal_glyph(hb_font_t * /*font*/, void *font_data,
     QFontEngine *fe = static_cast<QFontEngine *>(font_data);
     Q_ASSERT(fe);
 
+#if defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+    if (auto *cache = metricsFor(font)) {
+        auto &entry = cache->cmap[unicode & 127];
+        const quint64 value = entry.loadRelaxed();
+        if (quint32(value >> 32) == unicode && quint32(value)) {
+            *glyph = quint32(value);
+            return true;
+        }
+        *glyph = fe->glyphIndex(unicode);
+        if (*glyph)
+            entry.storeRelaxed((quint64(unicode) << 32) | *glyph);
+        return *glyph != 0;
+    }
+#else
+    Q_UNUSED(font);
+#endif
     *glyph = fe->glyphIndex(unicode);
-
     return *glyph != 0;
 }
 
@@ -507,6 +554,19 @@ _hb_qt_font_get_glyph_h_advance(hb_font_t *font, void *font_data,
     QFontEngine *fe = static_cast<QFontEngine *>(font_data);
     Q_ASSERT(fe);
 
+    const uint flags = hb_qt_font_get_use_design_metrics(font);
+#if defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+    // Cache unadjusted advances only. Kerning and positioning stay in
+    // HarfBuzz. Keep design metrics separate from hinted metrics.
+    auto *cache = (glyph <= 0xffff && (flags == 0 || flags == QFontEngine::DesignMetrics))
+            ? metricsFor(font) : nullptr;
+    const uint key = 0x10000u | glyph | (flags ? 0x20000u : 0u);
+    if (cache) {
+        const quint64 value = cache->widths[glyph & 127].loadRelaxed();
+        if (quint32(value >> 32) == key)
+            return qint32(quint32(value));
+    }
+#endif
     QFixed advance;
 
     QGlyphLayout g;
@@ -514,7 +574,11 @@ _hb_qt_font_get_glyph_h_advance(hb_font_t *font, void *font_data,
     g.glyphs = &glyph;
     g.advances = &advance;
 
-    fe->recalcAdvances(&g, QFontEngine::ShaperFlags(hb_qt_font_get_use_design_metrics(font)));
+    fe->recalcAdvances(&g, QFontEngine::ShaperFlags(flags));
+#if defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+    if (cache)
+        cache->widths[glyph & 127].storeRelaxed((quint64(key) << 32) | quint32(advance.value()));
+#endif
 
     return advance.value();
 }
@@ -709,6 +773,12 @@ _hb_qt_font_create(QFontEngine *fe)
     hb_font_set_ppem(font, int(x_ppem), int(y_ppem));
 
     hb_font_set_ptem(font, fe->fontDef.pointSize);
+#if defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+    auto *cache = new FontMetricsCache;
+    if (!hb_font_set_user_data(font, &metricsKey, cache,
+                              [](void *p) { delete static_cast<FontMetricsCache *>(p); }, false))
+        delete cache;
+#endif
 
     return font;
 }

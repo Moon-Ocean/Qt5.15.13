@@ -38,6 +38,7 @@
 ****************************************************************************/
 
 #include "qrasterizer_p.h"
+#include <QtCore/qvarlengtharray.h>
 
 #include <QPoint>
 #include <QRect>
@@ -160,6 +161,7 @@ private:
     inline bool clip(Q16Dot16 &xFP, int &iTop, int &iBottom, Q16Dot16 slopeFP, Q16Dot16 edgeFP, int winding);
     inline void mergeIntersection(Intersection *head, const Intersection &isect);
 
+    bool scanSparseRows();
     void prepareChunk();
 
     void emitNode(const Intersection *node);
@@ -384,6 +386,68 @@ void qScanConvert(QScanConverter &d, T allVertical)
     d.m_active.reset();
 }
 
+// A finely subdivided path may have thousands of edges but only a
+// handful intersect any given scanline. Bucket starts in linear time.
+// Fall back to the intersection tree before emitting anything if there
+// are too many simultaneous edges for a small sorted active list.
+bool QScanConverter::scanSparseRows()
+{
+    constexpr int limit = 32;
+    const int height = m_bottom - m_top + 1;
+    if (height <= 0 || height > 4096 || m_lines.size() > 8192)
+        return false;
+    struct Row { int head, delta; };
+    QVarLengthArray<Row, 640> rows(height + 1);
+    memset(rows.data(), 0, rows.size() * sizeof(Row));
+    QVarLengthArray<int, 1024> next(m_lines.size());
+    for (int i = 0; i < m_lines.size(); ++i) {
+        const Line &line = m_lines.at(i);
+        if (line.top < m_top || line.bottom > m_bottom || line.top > line.bottom)
+            return false;
+        auto &row = rows[line.top - m_top];
+        next[i] = row.head;
+        row.head = i + 1;
+        ++row.delta;
+        --rows[line.bottom + 1 - m_top].delta;
+    }
+    int count = 0;
+    for (const auto &row : rows) {
+        count += row.delta;
+        if (count > limit)
+            return false;
+    }
+    Q_ASSERT(count == 0);
+    Line *active[limit];
+    for (int y = m_top; y <= m_bottom; ++y) {
+        for (int n = rows[y - m_top].head; n; n = next[n - 1])
+            active[count++] = &m_lines.at(n - 1);
+        for (int i = 1; i < count; ++i) {
+            Line *line = active[i];
+            int j = i;
+            while (j && line->x < active[j-1]->x) {
+                active[j] = active[j-1];
+                --j;
+            }
+            active[j] = line;
+        }
+        int winding = 0, x = 0, keep = 0;
+        for (int i = 0; i < count; ++i) {
+            Line *line = active[i];
+            const int current = Q16Dot16ToInt(line->x);
+            if (winding & m_fillRuleMask)
+                m_spanBuffer->addSpan(x, current - x, y, 0xff);
+            winding += line->winding;
+            x = current;
+            if (y < line->bottom) {
+                line->x += line->delta;
+                active[keep++] = line;
+            }
+        }
+        count = keep;
+    }
+    return true;
+}
+
 void QScanConverter::end()
 {
     if (m_lines.isEmpty())
@@ -401,7 +465,7 @@ void QScanConverter::end()
             qScanConvert(*this, QBoolToType<true>());
         else
             qScanConvert(*this, QBoolToType<false>());
-    } else {
+    } else if (!scanSparseRows()) {
         for (int chunkTop = m_top; chunkTop <= m_bottom; chunkTop += CHUNK_SIZE) {
             prepareChunk();
 

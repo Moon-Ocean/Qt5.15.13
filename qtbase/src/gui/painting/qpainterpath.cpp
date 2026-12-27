@@ -2711,16 +2711,111 @@ QPainterPath QPainterPathStroker::createStroke(const QPainterPath &path) const
     QPainterPath stroke;
     if (path.isEmpty())
         return path;
+    // Keep one moderately sized user-space outline per thread. QPainterPath
+    // is implicitly shared. Compare every coordinate exactly, since path
+    // equality uses a tolerance and ignores some subpixel edits.
+    struct Part { int input, first, length, current; };
+    struct Outline {
+        QPainterPath source, result;
+        qreal width, miter, threshold, phase;
+        Qt::PenCapStyle cap;
+        Qt::PenJoinStyle join;
+        QVector<qreal> dashes;
+        QVector<Part> parts;
+    };
+    static thread_local Outline last;
+    const int size = path.elementCount();
+    const bool keep = size >= 16 && path.capacity() <= 4096 && d->dashPattern.capacity() <= 128;
+    const bool compatible = keep && last.source.elementCount() == size && last.width == width()
+        && last.miter == miterLimit() && last.threshold == curveThreshold()
+        && last.phase == d->dashOffset && last.cap == capStyle() && last.join == joinStyle()
+        && last.dashes.size() == d->dashPattern.size()
+        && (last.dashes.isEmpty() || !memcmp(last.dashes.constData(), d->dashPattern.constData(),
+                                              last.dashes.size() * sizeof(qreal)));
+    if (compatible) {
+        const auto *a = path.d_func()->elements.constData();
+        const auto *b = last.source.d_func()->elements.constData();
+        int i = 0;
+        while (i < size && a[i].type == b[i].type && a[i].x == b[i].x && a[i].y == b[i].y)
+            ++i;
+        if (i == size)
+            return last.result;
+    }
+    if (path.elementCount() >= 64 && path.elementCount() <= 8192)
+        stroke.reserve(compatible ? qMax(6 * size, last.result.elementCount() + 16) : 6 * size);
+    const bool roundLines = d->stroker.joinStyle() == Qt::RoundJoin
+                         && (!d->dashPattern.isEmpty() || !qtVectorPathForPath(path).isCurved());
+    if (roundLines)
+        d->stroker.setRoundGlyphJoin();
+    // A moveTo resets the dash phase and starts an independent pair of
+    // caps. When editing a compound polyline only restroke changed parts.
+    // Keep ranges in the existing output, without owning duplicate paths.
+    QVector<Part> parts;
+    const auto *input = path.d_func()->elements.constData();
+    if (keep && size >= 64) {
+        for (int i = 0; i < size && parts.size() <= 32; ++i) {
+            if (input[i].type == QPainterPath::MoveToElement) {
+                parts.append(Part{i, 0, 0, 0});
+            } else if (input[i].type != QPainterPath::LineToElement) {
+                parts.clear();
+                break;
+            }
+        }
+    }
+    const auto expand = [&](QStrokerOps &stroker) {
+        if (parts.size() < 2 || parts.size() > 32) {
+            parts.clear();
+            stroker.strokePath(path, &stroke, QTransform());
+            return;
+        }
+        stroker.setCurveThresholdFromTransform(QTransform());
+        const auto *prior = compatible && last.parts.size() == parts.size()
+                ? last.source.d_func()->elements.constData() : nullptr;
+        auto *out = stroke.d_func();
+        for (int j = 0; j < parts.size(); ++j) {
+            auto &part = parts[j];
+            const int begin = part.input;
+            const int end = j + 1 == parts.size() ? size : parts.at(j + 1).input;
+            part.first = stroke.isEmpty() ? 0 : out->elements.size();
+            bool same = prior && last.parts.at(j).input == begin
+                    && (end == size || last.parts.at(j + 1).input == end);
+            for (int i = begin; same && i < end; ++i)
+                same = input[i].x == prior[i].x && input[i].y == prior[i].y;
+            if (same) {
+                const auto &old = last.parts.at(j);
+                if (old.length) {
+                    out->elements.resize(part.first + old.length);
+                    memcpy(out->elements.data() + part.first,
+                           last.result.d_func()->elements.constData() + old.first,
+                           old.length * sizeof(QPainterPath::Element));
+                    out->cStart = part.first + old.current;
+                }
+            } else {
+                stroker.begin(&stroke);
+                stroker.moveTo(qt_real_to_fixed(input[begin].x), qt_real_to_fixed(input[begin].y));
+                for (int i = begin + 1; i < end; ++i)
+                    stroker.lineTo(qt_real_to_fixed(input[i].x), qt_real_to_fixed(input[i].y));
+                stroker.end();
+            }
+            part.length = stroke.isEmpty() ? 0 : out->elements.size() - part.first;
+            part.current = out->cStart - part.first;
+        }
+    };
     if (d->dashPattern.isEmpty()) {
-        d->stroker.strokePath(path, &stroke, QTransform());
+        expand(d->stroker);
     } else {
         QDashStroker dashStroker(&d->stroker);
         dashStroker.setDashPattern(d->dashPattern);
         dashStroker.setDashOffset(d->dashOffset);
         dashStroker.setClipRect(d->stroker.clipRect());
-        dashStroker.strokePath(path, &stroke, QTransform());
+        expand(dashStroker);
     }
+    if (roundLines)
+        d->stroker.setJoinStyle(Qt::RoundJoin);
     stroke.setFillRule(Qt::WindingFill);
+    if (keep && stroke.capacity() <= 16384)
+        last = {path, stroke, width(), miterLimit(), curveThreshold(), d->dashOffset,
+                capStyle(), joinStyle(), d->dashPattern, std::move(parts)};
     return stroke;
 }
 

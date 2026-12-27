@@ -462,8 +462,8 @@ void qt_scale_image_rgb32_on_rgb32(uchar *destPixels, int dbpl,
 #endif
     if (const_alpha == 256) {
         Blend_RGB32_on_RGB32_NoAlpha noAlpha;
-        qt_scale_image_32bit(destPixels, dbpl, srcPixels, sbpl, srch,
-                             targetRect, sourceRect, clip, noAlpha);
+        qt_scale_image_32bit<true>(destPixels, dbpl, srcPixels, sbpl, srch,
+                                   targetRect, sourceRect, clip, noAlpha);
     } else {
         Blend_RGB32_on_RGB32_ConstAlpha constAlpha(const_alpha);
         qt_scale_image_32bit(destPixels, dbpl, srcPixels, sbpl, srch,

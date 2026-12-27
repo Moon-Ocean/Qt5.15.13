@@ -57,17 +57,21 @@
 #include "qthread.h"
 #include "qvarlengtharray.h"
 #include "qstatictext.h"
+#include "qtextdocument.h"
 #include "qglyphrun.h"
 
 #include <qpa/qplatformtheme.h>
 #include <qpa/qplatformintegration.h>
 
 #include <private/qfontengine_p.h>
+#include <private/qfont_p.h>
+#include <QtCore/qcache.h>
 #include <private/qpaintengine_p.h>
 #include <private/qemulationpaintengine_p.h>
 #include <private/qpainterpath_p.h>
 #include <private/qtextengine_p.h>
 #include <private/qpaintengine_raster_p.h>
+#include "qrasternodecache_p.h"
 #include <private/qmath_p.h>
 #include <private/qstatictext_p.h>
 #include <private/qglyphrun_p.h>
@@ -5585,11 +5589,10 @@ void QPainter::drawGlyphRun(const QPointF &position, const QGlyphRun &glyphRun)
         return;
     }
 
-    QRawFont font = glyphRun.rawFont();
+    QGlyphRunPrivate *glyphRun_d = QGlyphRunPrivate::get(glyphRun);
+    const QRawFont &font = glyphRun_d->rawFont;
     if (!font.isValid())
         return;
-
-    QGlyphRunPrivate *glyphRun_d = QGlyphRunPrivate::get(glyphRun);
 
     const quint32 *glyphIndexes = glyphRun_d->glyphIndexData;
     const QPointF *glyphPositions = glyphRun_d->glyphPositionData;
@@ -5602,11 +5605,29 @@ void QPainter::drawGlyphRun(const QPointF &position, const QGlyphRun &glyphRun)
         ? d->extended->requiresPretransformedGlyphPositions(fontD->fontEngine, d->state->matrix)
         : d->engine->type() != QPaintEngine::CoreGraphics && !d->state->matrix.isAffine();
 
-    for (int i=0; i<count; ++i) {
-        QPointF processedPosition = position + glyphPositions[i];
-        if (engineRequiresPretransformedGlyphPositions)
-            processedPosition = d->state->transform().map(processedPosition);
-        fixedPointPositions[i] = QFixedPoint::fromPointF(processedPosition);
+    const auto &matrix = d->state->matrix;
+    if (engineRequiresPretransformedGlyphPositions && d->engine->type() == QPaintEngine::Raster
+            && fontD->fontEngine->type() == QFontEngine::DirectWrite) {
+        // Truncating a negative coordinate towards zero shifts its phase
+        // when the same run crosses the device origin. Keep the fractional
+        // position invariant under integer device translations.
+        const auto fixed = [](qreal v) { return QFixed::fromFixed(int(std::floor(v * 64))); };
+        for (int i = 0; i < count; ++i) {
+            const auto pt = matrix.map(position + glyphPositions[i]);
+            fixedPointPositions[i] = QFixedPoint(fixed(pt.x()), fixed(pt.y()));
+        }
+    } else if (!engineRequiresPretransformedGlyphPositions || matrix.type() == QTransform::TxNone) {
+        for (int i = 0; i < count; ++i)
+            fixedPointPositions[i] = QFixedPoint::fromPointF(position + glyphPositions[i]);
+    } else if (matrix.type() == QTransform::TxScale) {
+        for (int i = 0; i < count; ++i) {
+            const QPointF p = position + glyphPositions[i];
+            fixedPointPositions[i] = QFixedPoint(QFixed::fromReal(matrix.m11() * p.x() + matrix.dx()),
+                                                QFixed::fromReal(matrix.m22() * p.y() + matrix.dy()));
+        }
+    } else {
+        for (int i = 0; i < count; ++i)
+            fixedPointPositions[i] = QFixedPoint::fromPointF(matrix.map(position + glyphPositions[i]));
     }
 
     d->drawGlyphs(glyphIndexes, fixedPointPositions.data(), count, fontD->fontEngine,
@@ -5625,7 +5646,9 @@ void QPainterPrivate::drawGlyphs(const quint32 *glyphArray, QFixedPoint *positio
     QFixed leftMost;
     QFixed rightMost;
     QFixed baseLine;
-    for (int i=0; i<glyphCount; ++i) {
+    // Only decorations need glyph advances and a common baseline.
+    const int decoratedCount = (underline || overline || strikeOut) ? glyphCount : 0;
+    for (int i=0; i<decoratedCount; ++i) {
         glyph_metrics_t gm = fontEngine->boundingBox(glyphArray[i]);
         if (i == 0 || leftMost > positions[i].x)
             leftMost = positions[i].x;
@@ -5675,6 +5698,9 @@ void QPainterPrivate::drawGlyphs(const quint32 *glyphArray, QFixedPoint *positio
 
         engine->drawTextItem(QPointF(0, 0), textItem);
     }
+
+    if (!decoratedCount)
+        return;
 
     QTextItemInt::RenderFlags flags;
     if (underline)
@@ -5770,14 +5796,39 @@ void QPainter::drawStaticText(const QPointF &topLeftPosition, const QStaticText 
     QStaticTextPrivate *staticText_d =
             const_cast<QStaticTextPrivate *>(QStaticTextPrivate::get(&staticText));
 
-    if (font() != staticText_d->font) {
-        staticText_d->font = font();
-        staticText_d->needsRelayout = true;
-    }
-
-    QFontEngine *fe = staticText_d->font.d->engineForScript(QChar::Script_Common);
+    const QFont &active = d->state->font;
+    QFontEngine *fe = active.d->engineForScript(QChar::Script_Common);
     if (fe->type() == QFontEngine::Multi)
         fe = static_cast<QFontEngineMulti *>(fe)->engine(0);
+
+    if (active != staticText_d->font) {
+        // Resolving a single family against the device can add that very
+        // same name to an empty families list. The font database deduplicates
+        // it. Reuse prepare() only if the actual glyphs all use this face.
+        const auto &prepared = staticText_d->font;
+        const auto &request = active.d->request;
+        bool reuse = false;
+        if (!staticText_d->needsRelayout && staticText_d->itemCount
+                && (staticText_d->textFormat == Qt::PlainText
+                    || (staticText_d->textFormat == Qt::AutoText
+                        && !Qt::mightBeRichText(staticText_d->text)))
+                && active.d->dpi == prepared.d->dpi
+                && prepared.d->request.families.isEmpty() && request.families.size() == 1
+                && request.families.first() == request.family && !request.family.isEmpty()
+                && request.family == request.family.trimmed()
+                && !request.family.contains(QLatin1Char(','))
+                && !request.family.startsWith(QLatin1Char(0x27))
+                && !request.family.startsWith(QLatin1Char('"'))
+                && request.fallBackFamilies == prepared.d->request.fallBackFamilies) {
+            QFont normalized = active;
+            normalized.setFamilies({});
+            reuse = normalized == prepared;
+            for (int i = 0; reuse && i < staticText_d->itemCount; ++i)
+                reuse = staticText_d->items[i].fontEngine() == fe;
+        }
+        staticText_d->font = active;
+        staticText_d->needsRelayout = !reuse;
+    }
 
     // If we don't have an extended paint engine, if the painter is projected,
     // or if the font engine does not support the matrix, we go through standard
@@ -5858,6 +5909,7 @@ void QPainter::drawStaticText(const QPointF &topLeftPosition, const QStaticText 
     QPen oldPen = d->state->pen;
     QColor currentColor = oldPen.color();
     static const QColor bodyIndicator(0, 0, 0, 0);
+    const bool decorated = active.underline() || active.overline() || active.strikeOut();
     for (int i=0; i<staticText_d->itemCount; ++i) {
         QStaticTextItem *item = staticText_d->items + i;
         if (item->color.isValid() && currentColor != item->color
@@ -5870,9 +5922,10 @@ void QPainter::drawStaticText(const QPointF &topLeftPosition, const QStaticText 
         }
         d->extended->drawStaticTextItem(item);
 
-        qt_draw_decoration_for_glyphs(this, item->glyphs, item->glyphPositions,
-                                      item->numGlyphs, item->fontEngine(), staticText_d->font,
-                                      QTextCharFormat());
+        if (decorated)
+            qt_draw_decoration_for_glyphs(this, item->glyphs, item->glyphPositions,
+                                          item->numGlyphs, item->fontEngine(), staticText_d->font,
+                                          QTextCharFormat());
     }
     if (currentColor != oldPen.color())
         setPen(oldPen);
@@ -5880,6 +5933,103 @@ void QPainter::drawStaticText(const QPointF &topLeftPosition, const QStaticText 
     if (!staticText_d->untransformedCoordinates && oldMatrix.isTranslating())
         d->state->matrix = oldMatrix;
 }
+
+// The cache owns only shape data, never font engines or paint devices.
+// Font database changes invalidate layouts even if the font name is unchanged.
+extern quint64 qt_fontCacheGeneration();
+#if QT_CONFIG(harfbuzz) && defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+extern QFontEngine *qt_cachedLabel(const QFontPrivate *, const QString &, int *,
+                                   glyph_t *, QFixedPoint *, int *);
+#endif
+
+namespace {
+struct RasterFont
+{
+    QFontDef request;
+    int dpi = 0;
+    quint64 generation = 0;
+    quintptr face = 0;
+
+    bool matches(const QFontPrivate *font) const
+    {
+        return generation == qt_fontCacheGeneration() && dpi == font->dpi
+                && request == font->request && request.pointSize == font->request.pointSize
+                && request.fallBackFamilies == font->request.fallBackFamilies;
+    }
+
+    void set(const QFontPrivate *font, QFontEngine *engine)
+    {
+        request = font->request;
+        dpi = font->dpi;
+        generation = qt_fontCacheGeneration();
+        face = quintptr(engine);
+    }
+};
+
+struct RasterLabel : RasterFont
+{
+    int script;
+    Qt::LayoutDirection direction;
+    // Keep common short labels in the cache node itself.
+    QVarLengthArray<glyph_t, 24> glyphs;
+    QVarLengthArray<QFixedPoint, 24> positions;
+};
+
+static QFontEngine *primaryFace(const QFontPrivate *font, int script)
+{
+    QFontEngine *fe = font->engineForScript(script);
+    if (fe->type() == QFontEngine::Multi)
+        fe = static_cast<QFontEngineMulti *>(fe)->engine(0);
+    return fe;
+}
+
+// Only combine contiguous, left-to-right runs from one physical face.
+// Keep positions relative to the baseline, in the same 26.6 format as the paint engine.
+static QFontEngine *captureRasterLabel(const QTextEngine &engine, int *script,
+                                       glyph_t *glyphs, QFixedPoint *positions, int *numGlyphs)
+{
+    const auto *data = engine.layoutData;
+    if (data->items.isEmpty() || data->hasBidi)
+        return nullptr;
+    const auto &first = data->items.first();
+    QFontEngine *face = nullptr;
+    QFixed x;
+    int count = 0;
+    const auto generation = qt_fontCacheGeneration();
+    for (int j = 0; j < data->items.size(); ++j) {
+        const auto &item = data->items.at(j);
+        if (item.analysis.bidiLevel || item.analysis.flags >= QScriptAnalysis::TabOrObject
+            || item.analysis.flags == QScriptAnalysis::SmallCaps)
+            return nullptr;
+        engine.shape(j);
+        // Reuse the engine resolved by shape(), including its script and face.
+        auto *current = engine.fontEngine(item);
+        if (current->type() == QFontEngine::Multi)
+            current = static_cast<QFontEngineMulti *>(current)->engine(0);
+        if (current->type() == QFontEngine::Box || (face && face != current))
+            return nullptr;
+        face = current;
+        const auto src = engine.shapedGlyphs(&item);
+        if (src.numGlyphs <= 0 || count + src.numGlyphs > 192)
+            return nullptr;
+        QFixed advance;
+        for (int i = 0; i < src.numGlyphs; ++i) {
+            if (src.justifications[i].nKashidas || !src.glyphs[i] || (src.glyphs[i] >> 24)
+                || src.attributes[i].dontPrint)
+                return nullptr;
+            glyphs[count] = src.glyphs[i];
+            positions[count++] = QFixedPoint(x + advance + src.offsets[i].x, src.offsets[i].y);
+            advance += src.effectiveAdvance(i);
+        }
+        if (advance != item.width || generation != qt_fontCacheGeneration())
+            return nullptr;
+        x += advance;
+    }
+    *script = first.analysis.script;
+    *numGlyphs = count;
+    return face;
+}
+} // namespace
 
 /*!
    \internal
@@ -5912,6 +6062,88 @@ void QPainter::drawText(const QPointF &p, const QString &str, int tf, int justif
     }
 #endif
 
+    QRasterNodeCache<QString, RasterLabel> *cache = nullptr;
+    const auto *font = QFontPrivate::get(d->state->font);
+    // Draw pre-positioned glyphs on both the first draw and cache hits.
+    // Copy only the draw data before any engine calls. Reentrant painting
+    // can evict the entry, and copying a long label would allocate again.
+    const auto drawLabel = [&](const RasterLabel &local, QFontEngine *face) {
+        const auto script = local.script;
+        const auto expected = local.face;
+        const auto generation = local.generation;
+        const int count = local.glyphs.size();
+        Q_ASSERT(count <= 192 && count == local.positions.size());
+        glyph_t glyphs[192];
+        QFixedPoint positions[192];
+        memcpy(glyphs, local.glyphs.constData(), count * sizeof(glyph_t));
+        const auto x = QFixed::fromReal(QFixed::fromReal(p.x()).toReal() + d->state->matrix.dx());
+        const auto y = QFixed::fromReal(p.y() + d->state->matrix.dy());
+        for (int i = 0; i < count; ++i)
+            positions[i] = local.positions.at(i) + QFixedPoint(x, y);
+        if (!face)
+            face = primaryFace(font, script);
+        if (!face || quintptr(face) != expected || generation != qt_fontCacheGeneration()
+            || !d->extended->shouldDrawCachedGlyphs(face, d->state->matrix))
+            return false;
+        QStaticTextItem item;
+        item.setFontEngine(face);
+        item.numGlyphs = count;
+        item.glyphPositions = positions;
+        item.glyphs = glyphs;
+        d->extended->drawStaticTextItem(&item);
+        return true;
+    };
+    const auto storeAndDraw = [&](QFontEngine *face, int script, const glyph_t *glyphs,
+                                  const QFixedPoint *positions, int count) {
+        const int cost = int(sizeof(RasterLabel)) + 128 + str.size() * 2
+                + (count > 24 ? count * 12 : 0);
+        // Share a compact, owned QString. fromRawData has no allocation,
+        // and a short substring may otherwise retain a large reservation.
+        const int capacity = str.capacity();
+        const QString key = capacity && capacity <= str.size() + 32
+                ? str : QString(str.constData(), str.size());
+        auto *label = cache->allocate(key, cost);
+        label->set(font, face);
+        label->script = script;
+        label->direction = d->state->layoutDirection;
+        label->glyphs.clear();
+        label->positions.clear();
+        if (label->glyphs.capacity() > 24 && label->glyphs.capacity() > count) {
+            label->glyphs.squeeze();
+            label->positions.squeeze();
+        }
+        label->glyphs.append(glyphs, count);
+        label->positions.append(positions, count);
+        return drawLabel(*label, face);
+    };
+    if (!tf && !justificationPadding && str.size() <= 96 && d->engine->type() == QPaintEngine::Raster
+        && d->extended && d->state->layoutDirection != Qt::RightToLeft && d->state->matrix.type() <= QTransform::TxTranslate
+        // With a fractional translation, truncating each run on opposite
+        // sides of zero can differ by one 26.6 unit from a single origin.
+        && (d->state->matrix.dx() == 0 || p.x() + d->state->matrix.dx() >= 1)
+        && !font->underline && !font->strikeOut && !font->overline && font->kerning
+        && font->capital == QFont::MixedCase && !font->letterSpacing.value() && !font->wordSpacing.value()
+        && d->state->bgMode == Qt::TransparentMode) {
+        static thread_local QRasterNodeCache<QString, RasterLabel> labels(512 * 1024);
+        cache = &labels;
+        if (const auto *saved = labels.object(str)) {
+            if (saved->direction == d->state->layoutDirection && saved->matches(font)) {
+                if (drawLabel(*saved, nullptr))
+                    return;
+            }
+        }
+#if QT_CONFIG(harfbuzz) && defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+        glyph_t glyphs[96];
+        QFixedPoint positions[96];
+        int script, count;
+        const auto generation = qt_fontCacheGeneration();
+        if (auto *face = qt_cachedLabel(font, str, &script, glyphs, positions, &count)) {
+            if (generation == qt_fontCacheGeneration() && storeAndDraw(face, script, glyphs, positions, count))
+                return;
+        }
+#endif
+    }
+
     QStackTextEngine engine(str, d->state->font);
     engine.option.setTextDirection(d->state->layoutDirection);
     if (tf & (Qt::TextForceLeftToRight|Qt::TextForceRightToLeft)) {
@@ -5921,8 +6153,17 @@ void QPainter::drawText(const QPointF &p, const QString &str, int tf, int justif
     engine.itemize();
     QScriptLine line;
     line.length = str.length();
-    engine.shapeLine(line);
+    if (cache && engine.layoutData->string == str) {
+        glyph_t glyphs[192];
+        QFixedPoint positions[192];
+        int script, count;
+        if (auto *face = captureRasterLabel(engine, &script, glyphs, positions, &count)) {
+            if (storeAndDraw(face, script, glyphs, positions, count))
+                return;
+        }
+    }
 
+    engine.shapeLine(line);
     int nItems = engine.layoutData->items.size();
     QVarLengthArray<int> visualOrder(nItems);
     QVarLengthArray<uchar> levels(nItems);

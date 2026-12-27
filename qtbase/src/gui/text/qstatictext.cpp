@@ -688,8 +688,13 @@ void QStaticTextPrivate::init()
     QVector<QFixedPoint> positions = device.positions();
     QVector<glyph_t> glyphs = device.glyphs();
 
-    itemCount = deviceItems.size();
-    items = new QStaticTextItem[itemCount];
+    // The layout splits scripts even when the same font draws them all.
+    // The recorder appends glyphs and positions in paint order. Keep item
+    // boundaries for decorations, rich text and different fonts or colours.
+    const bool combine = textFormat == Qt::PlainText && !font.underline()
+            && !font.overline() && !font.strikeOut();
+    itemCount = 0;
+    items = new QStaticTextItem[deviceItems.size()];
 
     glyphPool = new glyph_t[glyphs.size()];
     memcpy(glyphPool, glyphs.constData(), glyphs.size() * sizeof(glyph_t));
@@ -697,11 +702,20 @@ void QStaticTextPrivate::init()
     positionPool = new QFixedPoint[positions.size()];
     memcpy(positionPool, positions.constData(), positions.size() * sizeof(QFixedPoint));
 
-    for (int i=0; i<itemCount; ++i) {
-        items[i] = deviceItems.at(i);
-
-        items[i].glyphs = glyphPool + items[i].glyphOffset;
-        items[i].glyphPositions = positionPool + items[i].positionOffset;
+    for (const auto &item : qAsConst(deviceItems)) {
+        if (combine && itemCount && item.numGlyphs) {
+            auto &prev = items[itemCount - 1];
+            if (prev.numGlyphs && prev.fontEngine() == item.fontEngine()
+                    && prev.color == item.color && prev.font == item.font
+                    && prev.glyphPositions[0].y == positionPool[item.positionOffset].y) {
+                prev.numGlyphs += item.numGlyphs;
+                continue;
+            }
+        }
+        auto &out = items[itemCount++];
+        out = item;
+        out.glyphs = glyphPool + item.glyphOffset;
+        out.glyphPositions = positionPool + item.positionOffset;
     }
 
     needsRelayout = false;

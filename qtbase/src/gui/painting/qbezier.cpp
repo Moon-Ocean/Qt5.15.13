@@ -238,6 +238,19 @@ static ShiftResult good_offset(const QBezier *b1, const QBezier *b2, qreal offse
     return Ok;
 }
 
+// Normalization is on the hot path of each subdivision. Ordinary
+// device coordinates need only one square root; keep hypot's scaling
+// for values whose squared length could overflow or underflow.
+static inline QPointF offsetNormal(const QPointF &delta)
+{
+    const qreal squared = QPointF::dotProduct(delta, delta);
+    if (squared >= std::numeric_limits<qreal>::min() && qIsFinite(squared)) {
+        const qreal length = qSqrt(squared);
+        return QPointF(delta.y() / length, -delta.x() / length);
+    }
+    return QLineF(QPointF(), delta).normalVector().unitVector().p2();
+}
+
 static ShiftResult shift(const QBezier *orig, QBezier *shifted, qreal offset, qreal threshold)
 {
     int map[4];
@@ -284,16 +297,15 @@ static ShiftResult shift(const QBezier *orig, QBezier *shifted, qreal offset, qr
 
     QPointF points_shifted[4];
 
-    QLineF prev = QLineF(QPointF(), points[1] - points[0]);
-    if (!prev.length())
+    const QPointF first = points[1] - points[0];
+    if (first.x() == 0 && first.y() == 0)
         return Discard;
-    QPointF prev_normal = prev.normalVector().unitVector().p2();
+    QPointF prev_normal = offsetNormal(first);
 
     points_shifted[0] = points[0] + offset * prev_normal;
 
     for (int i = 1; i < np - 1; ++i) {
-        QLineF next = QLineF(QPointF(), points[i + 1] - points[i]);
-        QPointF next_normal = next.normalVector().unitVector().p2();
+        const QPointF next_normal = offsetNormal(points[i + 1] - points[i]);
 
         QPointF normal_sum = prev_normal + next_normal;
 

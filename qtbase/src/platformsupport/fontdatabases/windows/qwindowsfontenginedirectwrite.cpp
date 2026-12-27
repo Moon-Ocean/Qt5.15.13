@@ -41,6 +41,7 @@
 
 #include "qwindowsfontenginedirectwrite_p.h"
 #include "qwindowsfontdatabase_p.h"
+#include "../../../gui/painting/qwindowsglyphbatch_p.h"
 
 #include <QtCore/QtEndian>
 #include <QtCore/qscopeguard.h>
@@ -530,7 +531,7 @@ void QWindowsFontEngineDirectWrite::recalcAdvances(QGlyphLayout *glyphs, QFontEn
     }
     if (SUCCEEDED(hr)) {
         qreal stretch = fontDef.stretch != QFont::AnyStretch ? fontDef.stretch / 100.0 : 1.0;
-        if (m_adaptiveSmoothing && m_unitsPerEm > 0) {
+        if (m_adaptiveSmoothing && !m_masksOnly && m_unitsPerEm > 0) {
             // QFixed::fromReal truncates. Round to the nearest 1/64 pixel
             // instead so fractional advances don't drift left along a run.
             const qreal scale = 64 * stretch * fontDef.pixelSize / m_unitsPerEm;
@@ -815,7 +816,7 @@ struct QWindowsFontEngineDirectWrite::GlyphRun
         matrix.m22 = t.m22();
 
         auto hint = engine.renderingHint();
-        if (engine.m_adaptiveSmoothing && t.type() <= QTransform::TxScale
+        if (engine.m_adaptiveSmoothing && !engine.m_masksOnly && t.type() <= QTransform::TxScale
                 && matrix.m11 > 0 && matrix.m22 > 0) {
             // DirectWrite selects bitmap strikes and grid fitting from the em size.
             run.fontEmSize *= matrix.m22;
@@ -828,6 +829,109 @@ struct QWindowsFontEngineDirectWrite::GlyphRun
         rendering = hintingPreferenceToRenderingMode(hint);
     }
 
+    // Keep origins on an integer grid. Per-glyph offsets preserve the
+    // original subpixel phases without splitting the analysis into runs.
+    static bool renderBatch(QFontEngine *base, const glyph_t *ids, const QFixed *phases,
+                            const QTransform &transform, QWindowsGlyphBatch::Strip *strip,
+                            QWindowsGlyphBatch::Convert convert, QRgb ink, bool reverse)
+    {
+        auto *engine = static_cast<QWindowsFontEngineDirectWrite *>(base);
+        GlyphRun glyph(*engine, ids[0], QFixed(), transform);
+        if (transform.type() > QTransform::TxScale || glyph.matrix.m11 != 1 || glyph.matrix.m22 != 1
+                || glyph.run.fontEmSize < 9 || glyph.run.fontEmSize > 32
+                || glyph.measuring != DWRITE_MEASURING_MODE_NATURAL)
+            return false;
+
+        constexpr int count = QWindowsGlyphBatch::Count;
+        UINT16 indices[count];
+        FLOAT advances[count];
+        DWRITE_GLYPH_METRICS metrics[count];
+        std::copy_n(ids, count, indices);
+        if (FAILED(glyph.run.fontFace->GetDesignGlyphMetrics(indices, count, metrics)))
+            return false;
+        const qreal scale = glyph.run.fontEmSize / qreal(engine->m_unitsPerEm);
+        qreal lo = 0, hi = 0;
+        for (const auto &m : metrics) {
+            lo = qMin(lo, m.leftSideBearing * scale);
+            hi = qMax(hi, (qreal(m.advanceWidth) - m.rightSideBearing) * scale);
+        }
+        if (lo < -32 || hi > 64)
+            return false;
+        // Allow space for hinting, the subpixel origin and ClearType filtering.
+        const int left = qFloor(lo) - 4;
+        const int pitch = qCeil(hi) + 5 - left;
+        std::fill_n(advances, count, FLOAT(pitch));
+        glyph.run.glyphCount = count;
+        glyph.run.glyphIndices = indices;
+        glyph.run.glyphAdvances = advances;
+        DWRITE_GLYPH_OFFSET offsets[count];
+        for (int i = 0; i < count; ++i)
+            offsets[i] = { FLOAT(phases[i].toReal()), 0 };
+        glyph.run.glyphOffsets = offsets;
+
+        IDWriteGlyphRunAnalysis *analysis = nullptr;
+        if (FAILED(glyph.analyze(engine->m_fontEngineData->directWriteFactory, &analysis)))
+            return false;
+        const auto release = qScopeGuard([analysis] { analysis->Release(); });
+        RECT rect;
+        const int width = pitch * count;
+        constexpr auto type = DWRITE_TEXTURE_CLEARTYPE_3x1;
+        if (FAILED(analysis->GetAlphaTextureBounds(type, &rect))
+                || rect.left < left || rect.right > left + width || rect.top < -96
+                || rect.bottom > 96 || rect.bottom <= rect.top)
+            return false;
+        rect.left = left;
+        rect.right = left + width;
+        const int height = rect.bottom - rect.top;
+        QVarLengthArray<BYTE, 16384> data(width * height * 3);
+        memset(data.data(), 0, data.size());
+        if (FAILED(analysis->CreateAlphaTexture(type, &rect, data.data(), data.size())))
+            return false;
+
+        int packedWidth = 0;
+        for (int i = 0; i < count; ++i) {
+            int start = pitch, end = 0;
+            for (int y = 0; y < height; ++y) {
+                const BYTE *src = data.constData() + (y * width + i * pitch) * 3;
+                const auto blank = [src](int x) {
+                    return !(src[3*x] | src[3*x + 1] | src[3*x + 2]);
+                };
+                int x = 0;
+                while (x < start && blank(x))
+                    ++x;
+                start = x;
+                x = pitch;
+                while (x > end && blank(x - 1))
+                    --x;
+                end = x;
+            }
+            if (!start || end == pitch)
+                return false;
+            if (start >= end)
+                continue;
+            strip->bounds[i] = QRect(left + start, rect.top, end - start, height);
+            packedWidth += end - start;
+        }
+        if (!packedWidth)
+            return false;
+
+        // Trim guard columns before allocating. The cache owns and evicts
+        // the strip as a unit, including the bearings of empty glyphs.
+        strip->image = QImage(packedWidth, height, QImage::Format_ARGB32);
+        if (strip->image.isNull())
+            return false;
+        auto *dst = reinterpret_cast<QRgb *>(strip->image.bits());
+        for (int i = 0; i < count; ++i) {
+            const QRect rect = strip->bounds[i];
+            if (rect.isEmpty())
+                continue;
+            const auto *src = data.constData() + (i * pitch + rect.x() - left) * 3;
+            convert(dst, packedWidth, src, width * 3, rect.size(), ink, reverse);
+            dst += rect.width();
+        }
+        return true;
+    }
+
     HRESULT analyze(IDWriteFactory *factory, IDWriteGlyphRunAnalysis **result) const
     {
         return factory->CreateGlyphRunAnalysis(&run, 1.0f, &matrix, rendering, measuring, 0, 0, result);
@@ -838,13 +942,15 @@ QImage QWindowsFontEngineDirectWrite::imageForGlyph(glyph_t t,
                                              QFixed subPixelPosition,
                                              int margin,
                                              const QTransform &originalTransform,
-                                             const QColor &color)
+                                             const QColor &color,
+                                             qreal phaseY)
 {
     QTransform xform = originalTransform;
     if (fontDef.stretch != 100 && fontDef.stretch != QFont::AnyStretch)
         xform.scale(fontDef.stretch / 100.0, 1.0);
 
-    const GlyphRun glyph(*this, t, subPixelPosition, xform);
+    GlyphRun glyph(*this, t, subPixelPosition, xform);
+    glyph.matrix.dy = FLOAT(phaseY);
     IDWriteGlyphRunAnalysis *glyphAnalysis = nullptr;
     HRESULT hr = glyph.analyze(m_fontEngineData->directWriteFactory, &glyphAnalysis);
 
@@ -1059,7 +1165,7 @@ void QWindowsFontEngineDirectWrite::renderGlyphRun(QImage *destination,
     }
 }
 
-void QWindowsFontEngineDirectWrite::enableAdaptiveSmoothing()
+void QWindowsFontEngineDirectWrite::enableAdaptiveSmoothing(bool masksOnly)
 {
 QT_WARNING_PUSH
 QT_WARNING_DISABLE_DEPRECATED
@@ -1067,25 +1173,41 @@ QT_WARNING_DISABLE_DEPRECATED
         return;
 QT_WARNING_POP
     m_adaptiveSmoothing = true;
-    if (m_unitsPerEm > 0 && !m_advanceCache)
+    m_masksOnly = masksOnly;
+    if (!masksOnly && m_unitsPerEm > 0 && !m_advanceCache)
         m_advanceCache.reset(new AdvanceCache);
     m_subPixelPositionCount = 4;
     QVariantMap features;
     features.insert(QStringLiteral("rawTextCoverage"), true);
     features.insert(QStringLiteral("positionedTextCoverage"), true);
+    features.insert(QStringLiteral("subpixelYCoverage"), true);
     // Raw A32 masks use only immutable face data and a per-call DirectWrite analysis.
     features.insert(QStringLiteral("parallelTextCoverage"), true);
     // Use design advances and legacy kerning only for unstretched faces.
     // Repeat for resized clones, whose design-to-pixel scale is different.
     if (m_unitsPerEm > 0 && fontDef.pixelSize > 0 && fontDef.pixelSize <= m_unitsPerEm
             && (fontDef.stretch == QFont::AnyStretch || fontDef.stretch == QFont::Unstretched)) {
-        static const bool carryFractions = qgetenv("PIXPIN_QT_FONT_ADVANCES") != "rounded";
-        if (carryFractions)
-            features.insert(QStringLiteral("correctAdvanceRounding"), true);
-        loadKerningPairs(QFixed::fromReal(m_unitsPerEm / fontDef.pixelSize));
+        // System faces can reuse DirectWrite's cached outlines. Additional
+        // workers mostly contend on this path. Private faces still need
+        // enough parallelism to rasterize every outline from scratch.
+        static QWindowsGlyphBatch systemBatch = { GlyphRun::renderBatch, 2 };
+        static QWindowsGlyphBatch privateBatch = { GlyphRun::renderBatch, 7 };
+        if (glyphFormat != Format_ARGB) {
+            auto *batch = masksOnly ? &privateBatch : &systemBatch;
+            features.insert(QWindowsGlyphBatch::key(), QVariant::fromValue(static_cast<void *>(batch)));
+        }
+        if (!masksOnly) {
+            static const bool carryFractions = qgetenv("PIXPIN_QT_FONT_ADVANCES") != "rounded";
+            if (carryFractions)
+                features.insert(QStringLiteral("correctAdvanceRounding"), true);
+            loadKerningPairs(QFixed::fromReal(m_unitsPerEm / fontDef.pixelSize));
+        }
     }
 
     setUserData(features);
+    if (masksOnly)
+        return;
+
     m_gasp = getSfntTable(MAKE_TAG('g', 'a', 's', 'p'));
     // TrueType maxp v1 records the maximum glyph instruction length at offset 26.
     const QByteArray maxp = getSfntTable(MAKE_TAG('m', 'a', 'x', 'p'));
@@ -1207,12 +1329,20 @@ QImage QWindowsFontEngineDirectWrite::alphaRGBMapForGlyph(glyph_t t,
     // bounds and origin returned by its own DirectWrite analysis.
     const Ink ink = m_adaptiveSmoothing ? currentInk() : Ink::Default;
     if (ink == Ink::Direct)
-        return imageForGlyph(t, subPixelPosition, 0, xform);
+        return imageForGlyph(t, subPixelPosition, 0, xform, QColor(),
+                             xform.type() == QTransform::TxRotate ? xform.dy() : 0);
 
     QImage mask = imageForGlyph(t,
                                 subPixelPosition,
                                 glyphMargin(QFontEngine::Format_A32),
                                 xform);
+
+    // QRawFont::alphaMapForGlyph(SubPixelAntialiasing) exposes the
+    // original LCD channels. Only painter-owned masks need ink transfer.
+    if (m_masksOnly && ink == Ink::Default) {
+        mask.setOffset(QPoint());
+        return mask;
+    }
 
     static const bool keepLcd = qgetenv("PIXPIN_QT_FONT_BOLD") == "lcd";
     const bool bold = fontDef.weight >= QFont::DemiBold;
@@ -1252,7 +1382,7 @@ QFontEngine *QWindowsFontEngineDirectWrite::cloneWithSize(qreal pixelSize) const
     fontEngine->fontDef.pixelSize = pixelSize;
     fontEngine->m_renderingHint = m_renderingHint;
     if (m_adaptiveSmoothing)
-        fontEngine->enableAdaptiveSmoothing();
+        fontEngine->enableAdaptiveSmoothing(m_masksOnly);
     if (!m_uniqueFamilyName.isEmpty()) {
         fontEngine->setUniqueFamilyName(m_uniqueFamilyName);
         QPlatformFontDatabase *pfdb = QGuiApplicationPrivate::platformIntegration()->fontDatabase();

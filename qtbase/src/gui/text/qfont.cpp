@@ -2884,8 +2884,16 @@ QFontCache::~QFontCache()
     clear();
 }
 
+static thread_local quint64 fontCacheGeneration = 0;
+
+quint64 qt_fontCacheGeneration()
+{
+    return fontCacheGeneration;
+}
+
 void QFontCache::clear()
 {
+    ++fontCacheGeneration;
     {
         EngineDataCache::Iterator it = engineDataCache.begin(),
                                  end = engineDataCache.end();

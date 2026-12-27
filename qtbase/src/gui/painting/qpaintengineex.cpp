@@ -492,6 +492,53 @@ void QPaintEngineEx::stroke(const QVectorPath &path, const QPen &inPen)
         // change the current transform. Normal transformed,
         // non-cosmetic pens will be transformed as part of fill
         // later, so they are also covered here..
+        // A long solid polyline can be repainted many times while the view
+        // is invalidated. Keep one expanded outline per painting thread.
+        // Dashes and cosmetic strokes depend on additional clip/device state.
+        struct StrokeOutline {
+            QVector<qreal> input, output;
+            QVector<QPainterPath::ElementType> commands, expanded;
+            QTransform matrix;
+            qreal width, miter;
+            Qt::PenCapStyle cap;
+            Qt::PenJoinStyle join;
+            uint hints, outputHints;
+        };
+        StrokeOutline *cached = nullptr;
+        // A straight, non-cosmetic polyline is expanded entirely in
+        // logical coordinates. Its outline is independent of the matrix.
+        if ((pointCount >= 32 || (pointCount >= 4 && !path.isCurved()))
+            && pointCount <= 16384 && types && pen.style() == Qt::SolidLine
+            && type() == QPaintEngine::Raster) {
+            static thread_local StrokeOutline last;
+            cached = &last;
+            if (last.commands.size() == pointCount && last.width == pen.widthF()
+                && last.miter == pen.miterLimit() && last.cap == pen.capStyle()
+                && last.join == pen.joinStyle() && last.hints == path.hints()
+                && (!path.isCurved() || last.matrix == state()->matrix)
+                && !memcmp(last.commands.constData(), types, pointCount * sizeof(*types))
+                && !memcmp(last.input.constData(), points, pointCount * 2 * sizeof(*points))) {
+                const auto vertices = last.output;
+                const auto elements = last.expanded;
+                QVectorPath outline(vertices.constData(), elements.size(), elements.constData(), last.outputHints);
+                fill(outline, pen.brush());
+                return;
+            }
+        }
+
+        // For polylines both offsets are exact normals. Use their cross
+        // product and bisector, avoiding angle conversion at each vertex.
+        // The dash stroker flattens curves before forwarding segments.
+        const bool normalJoin = pen.joinStyle() == Qt::RoundJoin && type() == QPaintEngine::Raster
+                             && (!path.isCurved() || d->activeStroker == &d->dasher);
+        if (normalJoin)
+            d->stroker.setRoundGlyphJoin();
+        if (normalJoin && pointCount >= 256 && pointCount <= 16384) {
+            // Each join contributes up to three cubic points on the outside
+            // and two line points on the inside, plus the two line ends.
+            d->strokeHandler->pts.reserve(14 * pointCount);
+            d->strokeHandler->types.reserve(7 * pointCount);
+        }
         d->activeStroker->setCurveThresholdFromTransform(state()->matrix);
         d->activeStroker->begin(d->strokeHandler);
         if (types) {
@@ -533,6 +580,8 @@ void QPaintEngineEx::stroke(const QVectorPath &path, const QPen &inPen)
                 d->activeStroker->lineTo(path.points()[0], path.points()[1]);
         }
         d->activeStroker->end();
+        if (normalJoin)
+            d->stroker.setJoinStyle(pen.joinStyle());
 
         if (!d->strokeHandler->types.size()) // an empty path...
             return;
@@ -541,6 +590,20 @@ void QPaintEngineEx::stroke(const QVectorPath &path, const QPen &inPen)
                                d->strokeHandler->types.size(),
                                d->strokeHandler->types.data(),
                                flags);
+        if (cached && strokePath.elementCount() <= 65536) {
+            cached->matrix = state()->matrix;
+            cached->width = pen.widthF();
+            cached->miter = pen.miterLimit();
+            cached->cap = pen.capStyle();
+            cached->join = pen.joinStyle();
+            cached->hints = path.hints();
+            cached->outputHints = flags;
+            cached->input = QVector<qreal>(path.points(), path.points() + 2 * pointCount);
+            cached->commands = QVector<QPainterPath::ElementType>(path.elements(), path.elements() + pointCount);
+            cached->output = QVector<qreal>(strokePath.points(), strokePath.points() + 2 * strokePath.elementCount());
+            cached->expanded = QVector<QPainterPath::ElementType>(strokePath.elements(),
+                                                              strokePath.elements() + strokePath.elementCount());
+        }
         fill(strokePath, pen.brush());
     } else {
         // For cosmetic pens we need a bit of trickery... We to process xform the input points

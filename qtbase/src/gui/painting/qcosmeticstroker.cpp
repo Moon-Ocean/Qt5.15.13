@@ -40,6 +40,7 @@
 #include "qcosmeticstroker_p.h"
 #include "private/qpainterpath_p.h"
 #include "private/qrgba64_p.h"
+#include "private/qsimd_p.h"
 #include <qdebug.h>
 
 QT_BEGIN_NAMESPACE
@@ -164,15 +165,19 @@ inline void drawPixel(QCosmeticStroker *stroker, int x, int y, int coverage)
     ++stroker->current_span;
 }
 
-inline void drawPixelARGB32(QCosmeticStroker *stroker, int x, int y, int coverage)
+Q_ALWAYS_INLINE void drawPixelARGB32(QCosmeticStroker *stroker, int x, int y, int coverage)
 {
     const QRect &cl = stroker->clip;
     if (x < cl.x() || x > cl.right() || y < cl.y() || y > cl.bottom())
         return;
 
     int offset = x + stroker->ppl*y;
-    uint c = BYTE_MUL(stroker->color, coverage);
-    stroker->pixels[offset] = sourceOver(stroker->pixels[offset], c);
+    const uint ink = stroker->color;
+    uint &dst = stroker->pixels[offset];
+    if (qAlpha(ink) == 255)
+        dst = INTERPOLATE_PIXEL_255(ink, coverage, dst, 255 - coverage);
+    else
+        dst = sourceOver(dst, BYTE_MUL(ink, coverage));
 }
 
 inline void drawPixelARGB32Opaque(QCosmeticStroker *stroker, int x, int y, int)
@@ -233,8 +238,9 @@ static StrokeLine strokeLine(int strokeSelection)
 void QCosmeticStroker::setup()
 {
     blend = state->penData.blend;
-    if (state->clip && state->clip->enabled && state->clip->hasRectClip && !state->clip->clipRect.isEmpty()) {
-        clip &= state->clip->clipRect;
+    const QClipData *activeClip = state->penData.clip;
+    if (activeClip && activeClip->hasRectClip && !activeClip->clipRect.isEmpty()) {
+        clip &= activeClip->clipRect;
         blend = state->penData.unclipped_blend;
     }
 
@@ -381,7 +387,8 @@ void QCosmeticStroker::drawLine(const QPointF &p1, const QPointF &p2)
 
     stroke(this, start.x(), start.y(), end.x(), end.y(), drawCaps ? CapBegin|CapEnd : 0);
 
-    blend(current_span, spans, &state->penData);
+    if (current_span)
+        blend(current_span, spans, &state->penData);
     current_span = 0;
 }
 
@@ -645,6 +652,33 @@ void QCosmeticStroker::drawPath(const QVectorPath &path)
 void QCosmeticStroker::renderCubic(const QPointF &p1, const QPointF &p2, const QPointF &p3, const QPointF &p4, int caps)
 {
 //    qDebug() << ">>>> renderCubic" << p1 << p2 << p3 << p4 << capString(caps);
+    // The deviation from the chord at one and two thirds bounds both
+    // coordinate errors, even when a curve reverses along the chord.
+    // Choose a power-of-two subdivision in device pixels (as in Skia's
+    // compute_cubic_segs). Do not change dash phase or aliased endpoints.
+    if (state->flags.antialiased && !pattern && !state->lastPen.isCosmetic()
+        && state->lastPen.widthF() * state->txscale == 1) {
+        const QPointF step = (p4 - p1) / 3;
+        const QPointF u = p2 - p1 - step;
+        const QPointF v = p3 - p4 + step;
+        const qreal error = qMax(qMax(qAbs(u.x()), qAbs(u.y())), qMax(qAbs(v.x()), qAbs(v.y())));
+        int segments = 1;
+        while (segments < 512 && error >= segments * segments * qreal(0.125))
+            segments *= 2;
+        const QPointF a = 3 * (p2 - p3) + p4 - p1;
+        const QPointF b = 3 * (p1 - 2 * p2 + p3);
+        const QPointF c = 3 * (p2 - p1);
+        QPointF last = p1;
+        for (int i = 1; i < segments; ++i) {
+            const qreal t = qreal(i) / segments;
+            const QPointF point = ((a * t + b) * t + c) * t + p1;
+            stroke(this, last.x(), last.y(), point.x(), point.y(), caps & CapBegin);
+            caps &= CapEnd;
+            last = point;
+        }
+        stroke(this, last.x(), last.y(), p4.x(), p4.y(), caps);
+        return;
+    }
     const int maxSubDivisions = 6;
     PointF points[3*maxSubDivisions + 4];
 
@@ -935,6 +969,66 @@ static bool drawLine(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx2,
 }
 
 
+// Both neighbours on an AA scanline share the source and have
+// complementary weights. Clip the pair together in the common case.
+template<DrawPixel pixel, bool vertical>
+static Q_ALWAYS_INLINE void drawCoveragePair(QCosmeticStroker *s, int x, int y, uint alpha, uint weight)
+{
+    const uint a = ((255 - alpha) * weight) >> 6;
+    const uint b = (alpha * weight) >> 6;
+    if (pixel == drawPixelARGB32
+        && x >= s->clip.left() && x <= s->clip.right() - int(vertical)
+        && y >= s->clip.top() && y <= s->clip.bottom() - int(!vertical)) {
+        uint *p = s->pixels + qsizetype(y) * s->ppl + x;
+        const int step = vertical ? 1 : s->ppl;
+        const uint ink = s->color;
+#if defined(__SSE2__)
+        // One packed 16-bit operation covers both neighbours. The
+        // horizontal pair is contiguous, the vertical pair strided.
+        const auto zero = _mm_setzero_si128();
+        const auto src = _mm_unpacklo_epi8(_mm_set1_epi32(ink), zero);
+        const auto pixels = vertical
+            ? _mm_loadl_epi64(reinterpret_cast<const __m128i *>(p))
+            : _mm_unpacklo_epi32(_mm_cvtsi32_si128(p[0]), _mm_cvtsi32_si128(p[step]));
+        const auto dst = _mm_unpacklo_epi8(pixels, zero);
+        const auto weights = _mm_unpacklo_epi64(_mm_set1_epi16(short(a)), _mm_set1_epi16(short(b)));
+        const auto div255 = [](__m128i v) {
+            return _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(v, _mm_srli_epi16(v, 8)),
+                                                 _mm_set1_epi16(128)), 8);
+        };
+        __m128i blended;
+        if (qAlpha(ink) == 255) {
+            blended = div255(_mm_add_epi16(_mm_mullo_epi16(_mm_sub_epi16(src, dst), weights),
+                                           _mm_sub_epi16(_mm_slli_epi16(dst, 8), dst)));
+        } else {
+            // Match both rounding steps of sourceOver(dst, BYTE_MUL(ink, coverage)).
+            const auto scaled = div255(_mm_mullo_epi16(src, weights));
+            const auto alpha = _mm_shufflehi_epi16(_mm_shufflelo_epi16(scaled, 0xff), 0xff);
+            const auto inv = _mm_sub_epi16(_mm_set1_epi16(255), alpha);
+            blended = _mm_add_epi16(scaled, div255(_mm_mullo_epi16(dst, inv)));
+        }
+        const auto result = _mm_packus_epi16(blended, zero);
+        if (vertical) {
+            _mm_storel_epi64(reinterpret_cast<__m128i *>(p), result);
+        } else {
+            p[0] = _mm_cvtsi128_si32(result);
+            p[step] = _mm_cvtsi128_si32(_mm_srli_si128(result, 4));
+        }
+#else
+        if (qAlpha(ink) == 255) {
+            p[0] = INTERPOLATE_PIXEL_255(ink, a, p[0], 255 - a);
+            p[step] = INTERPOLATE_PIXEL_255(ink, b, p[step], 255 - b);
+        } else {
+            p[0] = sourceOver(p[0], BYTE_MUL(ink, a));
+            p[step] = sourceOver(p[step], BYTE_MUL(ink, b));
+        }
+#endif
+    } else {
+        pixel(s, x, y, a);
+        pixel(s, x + int(vertical), y + int(!vertical), b);
+    }
+}
+
 template<DrawPixel drawPixel, class Dasher>
 static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx2, qreal ry2, int caps)
 {
@@ -987,8 +1081,7 @@ static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx
         // draw first pixel
         if (dasher.on()) {
             uint alpha = (quint8)(x >> 8);
-            drawPixel(stroker, x>>16, y, (255-alpha) * alphaStart >> 6);
-            drawPixel(stroker, (x>>16) + 1, y, alpha * alphaStart >> 6);
+            drawCoveragePair<drawPixel, true>(stroker, x>>16, y, alpha, alphaStart);
         }
         dasher.adjust();
         x += xinc;
@@ -997,8 +1090,7 @@ static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx
             do {
                 if (dasher.on()) {
                     uint alpha = (quint8)(x >> 8);
-                    drawPixel(stroker, x>>16, y, (255-alpha));
-                    drawPixel(stroker, (x>>16) + 1, y, alpha);
+                    drawCoveragePair<drawPixel, true>(stroker, x>>16, y, alpha, 64);
                 }
                 dasher.adjust();
                 x += xinc;
@@ -1007,8 +1099,7 @@ static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx
         // draw last pixel
         if (alphaEnd && dasher.on()) {
             uint alpha = (quint8)(x >> 8);
-            drawPixel(stroker, x>>16, y, (255-alpha) * alphaEnd >> 6);
-            drawPixel(stroker, (x>>16) + 1, y, alpha * alphaEnd >> 6);
+            drawCoveragePair<drawPixel, true>(stroker, x>>16, y, alpha, alphaEnd);
         }
     } else {
         // horizontal
@@ -1050,8 +1141,7 @@ static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx
         // draw first pixel
         if (dasher.on()) {
             uint alpha = (quint8)(y >> 8);
-            drawPixel(stroker, x, y>>16, (255-alpha) * alphaStart >> 6);
-            drawPixel(stroker, x, (y>>16) + 1, alpha * alphaStart >> 6);
+            drawCoveragePair<drawPixel, false>(stroker, x, y>>16, alpha, alphaStart);
         }
         dasher.adjust();
         y += yinc;
@@ -1061,8 +1151,7 @@ static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx
             do {
                 if (dasher.on()) {
                     uint alpha = (quint8)(y >> 8);
-                    drawPixel(stroker, x, y>>16, (255-alpha));
-                    drawPixel(stroker, x, (y>>16) + 1, alpha);
+                    drawCoveragePair<drawPixel, false>(stroker, x, y>>16, alpha, 64);
                 }
                 dasher.adjust();
                 y += yinc;
@@ -1071,8 +1160,7 @@ static bool drawLineAA(QCosmeticStroker *stroker, qreal rx1, qreal ry1, qreal rx
         // draw last pixel
         if (alphaEnd && dasher.on()) {
             uint alpha = (quint8)(y >> 8);
-            drawPixel(stroker, x, y>>16, (255-alpha) * alphaEnd >> 6);
-            drawPixel(stroker, x, (y>>16) + 1, alpha * alphaEnd >> 6);
+            drawCoveragePair<drawPixel, false>(stroker, x, y>>16, alpha, alphaEnd);
         }
     }
     return true;

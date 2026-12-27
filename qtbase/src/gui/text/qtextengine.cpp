@@ -42,6 +42,12 @@
 #include "qtextformat.h"
 #include "qtextformat_p.h"
 #include "qtextengine_p.h"
+#if QT_CONFIG(harfbuzz)
+#include "qharfbuzzng_p.h"
+#if defined(Q_OS_WIN) && HB_VERSION_MAJOR == 1 && HB_VERSION_MINOR == 7
+#include <harfbuzz/hb-ot.h>
+#endif
+#endif
 #include "qabstracttextdocumentlayout.h"
 #include "qtextlayout.h"
 #include "qtextboundaryfinder.h"
@@ -57,6 +63,7 @@
 #include <qguiapplication.h>
 #include <qinputmethod.h>
 #include <algorithm>
+#include <memory>
 #include <stdlib.h>
 
 QT_BEGIN_NAMESPACE
@@ -1395,6 +1402,214 @@ static void applyVisibilityRules(ushort ucs, QGlyphLayout *glyphs, uint glyphPos
     }
 }
 
+#if QT_CONFIG(harfbuzz) && defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+extern quint64 qt_shapeFontId(QFontEngine *);
+
+#if defined(Q_OS_WIN) && HB_VERSION_MAJOR == 1 && HB_VERSION_MINOR == 7
+// In the bundled HarfBuzz 1.7 OpenType shaper a GPOS table disables
+// fallback kerning. For Han text and ASCII words there is no reordering,
+// normalization or joining. Only use nominal metrics if no glyph can start
+// a substitution or positioning lookup. Leave all other runs to HarfBuzz.
+static bool needsLegacyKerning(hb_face_t *face);
+static bool tryNominalRun(QFontEngine *engine, quint64 serial, int script, const ushort *text,
+                          int length, QGlyphLayout glyphs, ushort *clusters)
+{
+QT_WARNING_PUSH
+QT_WARNING_DISABLE_DEPRECATED
+    if (engine->type() != QFontEngine::DirectWrite || engine->symbol
+            || (engine->fontDef.styleStrategy & QFont::ForceIntegerMetrics)
+            || !engine->supportsSubPixelPositions())
+        return false;
+QT_WARNING_POP
+    for (int i = 0; i < length; ++i) {
+        const ushort c = text[i];
+        if (c == ' ' || (c >= '0' && c <= '9'))
+            continue;
+        if (script == QChar::Script_Han && c >= 0x4e00 && c <= 0x9fff)
+            continue;
+        if (script == QChar::Script_Latin && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')))
+            continue;
+        return false;
+    }
+
+    struct Coverage {
+        struct Metric { ushort character; glyph_t glyph; QFixed advance; };
+        Metric metrics[128] = {};
+        quint64 serial = 0;
+        std::unique_ptr<hb_set_t, decltype(&hb_set_destroy)> inputs{nullptr, hb_set_destroy};
+        bool round = false;
+        bool legacyKerning = false;
+    };
+    static thread_local Coverage coverage;
+    if (coverage.serial != serial) {
+        coverage.serial = serial;
+        coverage.inputs.reset();
+        std::fill_n(coverage.metrics, 128, Coverage::Metric{});
+        auto *face = hb_qt_face_get_for_engine(engine);
+        const auto shapers = hb_shape_list_shapers();
+        if (!face || !shapers || !shapers[0] || strcmp(shapers[0], "ot")
+                || !hb_ot_layout_has_positioning(face))
+            return false;
+        const unsigned substitutions = hb_ot_layout_table_get_lookup_count(face, HB_OT_TAG_GSUB);
+        const unsigned positions = hb_ot_layout_table_get_lookup_count(face, HB_OT_TAG_GPOS);
+        // Bound the one-time coverage scan for fonts with large lookup lists.
+        if (substitutions + positions > 16)
+            return false;
+        auto *inputs = hb_set_create();
+        for (unsigned i = 0; i < substitutions; ++i)
+            hb_ot_layout_lookup_collect_glyphs(face, HB_OT_TAG_GSUB, i, nullptr, inputs, nullptr, nullptr);
+        for (unsigned i = 0; i < positions; ++i)
+            hb_ot_layout_lookup_collect_glyphs(face, HB_OT_TAG_GPOS, i, nullptr, inputs, nullptr, nullptr);
+        hb_ot_layout_get_glyphs_in_class(face, HB_OT_LAYOUT_GLYPH_CLASS_MARK, inputs);
+        if (!hb_set_allocation_successful(inputs)) {
+            hb_set_destroy(inputs);
+            return false;
+        }
+        coverage.inputs.reset(inputs);
+        coverage.legacyKerning = !engine->kerning_pairs.isEmpty() && needsLegacyKerning(face);
+        coverage.round = engine->userData().toMap().value(QStringLiteral("correctAdvanceRounding")).toBool();
+    }
+    if (!coverage.inputs)
+        return false;
+    // These are unadjusted, single-character metrics. Fractional carries
+    // must be recalculated over the whole item when any character changes.
+    glyphs.numGlyphs = length;
+    for (int i = 0; i < length; ++i) {
+        const auto &metric = coverage.metrics[text[i] & 127];
+        if (metric.character == text[i]) {
+            glyphs.glyphs[i] = metric.glyph;
+            glyphs.advances[i] = metric.advance;
+            continue;
+        }
+        int count = length;
+        if (!engine->stringToCMap(reinterpret_cast<const QChar *>(text), length, &glyphs, &count,
+                                  QFontEngine::GlyphIndicesOnly) || count != length)
+            return false;
+        for (int j = 0; j < length; ++j) {
+            if (!glyphs.glyphs[j] || hb_set_has(coverage.inputs.get(), glyphs.glyphs[j]))
+                return false;
+        }
+        engine->recalcAdvances(&glyphs, {});
+        for (int j = 0; j < length; ++j)
+            coverage.metrics[text[j] & 127] = {text[j], glyphs.glyphs[j], glyphs.advances[j]};
+        break;
+    }
+
+    for (int i = 0; i < length; ++i) {
+        clusters[i] = ushort(i);
+        glyphs.attributes[i].clusterStart = true;
+        glyphs.offsets[i] = QFixedPoint();
+    }
+    if (length > 1 && script == QChar::Script_Latin && coverage.legacyKerning)
+        engine->doKerning(&glyphs, QFontEngine::DesignMetrics);
+    if (length > 1 && coverage.round)
+        engine->recalcAdvances(&glyphs, QFontEngine::CorrectAdvanceRounding);
+    return true;
+}
+#endif
+
+namespace {
+// Reuse a complete, independently shaped script item. Never split clusters
+// or infer widths from similar text. Owned by the thread, with no references
+// to a font, a document or the caller's backing string.
+struct ShortShape
+{
+    static constexpr int Limit = 12;
+    quint64 serial = 0;
+    QScriptAnalysis analysis;
+    ushort text[Limit];
+    ushort clusters[Limit];
+    glyph_t glyphs[Limit];
+    QFixed advances[Limit];
+    QFixedPoint offsets[Limit];
+    QGlyphAttributes attributes[Limit];
+    QFixed width;
+    int length;
+    int count;
+
+    bool matches(quint64 face, const QScriptItem &item, const ushort *s, int n) const
+    {
+        return serial == face && length == n && analysis == item.analysis
+                && !memcmp(text, s, n * sizeof(ushort));
+    }
+
+    void restore(QScriptItem &item, QGlyphLayout dest, ushort *log) const
+    {
+        item.width = width;
+        item.num_glyphs = count;
+        memcpy(log, clusters, length * sizeof(ushort));
+        memcpy(dest.glyphs, glyphs, count * sizeof(glyph_t));
+        memcpy(dest.advances, advances, count * sizeof(QFixed));
+        memcpy(dest.offsets, offsets, count * sizeof(QFixedPoint));
+        memcpy(dest.attributes, attributes, count * sizeof(QGlyphAttributes));
+    }
+
+    void save(quint64 face, const QScriptItem &item, const ushort *s, int n,
+              const QGlyphLayout &src, const ushort *log)
+    {
+        serial = face;
+        analysis = item.analysis;
+        width = item.width;
+        count = item.num_glyphs;
+        length = n;
+        memcpy(text, s, n * sizeof(ushort));
+        memcpy(clusters, log, n * sizeof(ushort));
+        memcpy(glyphs, src.glyphs, count * sizeof(glyph_t));
+        memcpy(advances, src.advances, count * sizeof(QFixed));
+        memcpy(offsets, src.offsets, count * sizeof(QFixedPoint));
+        memcpy(attributes, src.attributes, count * sizeof(QGlyphAttributes));
+    }
+};
+
+struct ShapeSet
+{
+    ShortShape ways[2];
+    int victim = 0;
+
+    static ShapeSet &get(quint64 serial, const ushort *s, int n)
+    {
+        static thread_local std::unique_ptr<ShapeSet[]> sets(new ShapeSet[256]);
+        const uint hash = qHashBits(s, n * sizeof(ushort), uint(serial));
+        return sets[hash & 255];
+    }
+
+    const ShortShape *find(QFontEngine *primary, quint64 serial, const QScriptItem &item,
+                           const ushort *s, int n)
+    {
+        for (int i = 0; i < 2; ++i) {
+            if (ways[i].matches(serial, item, s, n)) {
+                victim = 1 - i;
+                return &ways[i];
+            }
+        }
+#if defined(Q_OS_WIN) && HB_VERSION_MAJOR == 1 && HB_VERSION_MINOR == 7
+        const int script = item.analysis.script;
+        if ((script == QChar::Script_Han || script == QChar::Script_Latin)
+                && primary->type() == QFontEngine::DirectWrite) {
+            QGlyphLayoutArray<ShortShape::Limit> glyphs;
+            ushort clusters[ShortShape::Limit];
+            if (tryNominalRun(primary, serial, script, s, n, glyphs, clusters)) {
+                QScriptItem shaped(item.position, item.analysis);
+                glyphs.numGlyphs = shaped.num_glyphs = n;
+                qt_getJustificationOpportunities(s, n, shaped, glyphs, clusters);
+                shaped.width = QFixed();
+                for (int i = 0; i < n; ++i)
+                    shaped.width += glyphs.advances[i];
+                auto &result = ways[victim];
+                result.save(serial, shaped, s, n, glyphs, clusters);
+                victim ^= 1;
+                return &result;
+            }
+        }
+#else
+        Q_UNUSED(primary);
+#endif
+        return nullptr;
+    }
+};
+} // namespace
+#endif
+
 void QTextEngine::shapeText(int item) const
 {
     Q_ASSERT(item < layoutData->items.size());
@@ -1458,22 +1673,50 @@ void QTextEngine::shapeText(int item) const
     } else
 #endif
     {
-        QFont font = this->font(si);
-        kerningEnabled = font.d->kerning;
-        shapingEnabled = QFontEngine::scriptRequiresOpenType(QChar::Script(si.analysis.script))
-                || (font.d->request.styleStrategy & QFont::PreferNoShaping) == 0;
-        letterSpacingIsAbsolute = font.d->letterSpacingIsAbsolute;
-        letterSpacing = font.d->letterSpacing;
-        wordSpacing = font.d->wordSpacing;
+        const auto readFont = [&](const QFont &font) {
+            kerningEnabled = font.d->kerning;
+            shapingEnabled = QFontEngine::scriptRequiresOpenType(QChar::Script(si.analysis.script))
+                    || (font.d->request.styleStrategy & QFont::PreferNoShaping) == 0;
+            letterSpacingIsAbsolute = font.d->letterSpacingIsAbsolute;
+            letterSpacing = font.d->letterSpacing;
+            wordSpacing = font.d->wordSpacing;
 
-        if (letterSpacingIsAbsolute && letterSpacing.value())
-            letterSpacing *= font.d->dpi / qt_defaultDpiY();
+            if (letterSpacingIsAbsolute && letterSpacing.value())
+                letterSpacing *= font.d->dpi / qt_defaultDpiY();
+        };
+        if (!hasFormats() && si.analysis.flags != QScriptAnalysis::SmallCaps)
+            readFont(fnt);
+        else
+            readFont(this->font(si));
     }
+
+#if QT_CONFIG(harfbuzz) && defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+    ShapeSet *set = nullptr;
+    quint64 serial = 0;
+    if (itemLength > 0 && itemLength <= ShortShape::Limit && !si.analysis.bidiLevel
+            && !si.analysis.flags && kerningEnabled && shapingEnabled && !letterSpacing.value()
+            && !wordSpacing.value() && !option.useDesignMetrics()
+            && fontEngine->type() == QFontEngine::Multi && qt_useHarfbuzzNG()) {
+        auto *primary = static_cast<QFontEngineMulti *>(fontEngine)->engine(0);
+        if (primary->type() != QFontEngine::Box)
+            serial = qt_shapeFontId(primary);
+        if (serial) {
+            set = &ShapeSet::get(serial, string, itemLength);
+            if (const auto *cached = set->find(primary, serial, si, string, itemLength)) {
+                cached->restore(si, availableGlyphs(&si), logClusters(&si));
+                layoutData->used += si.num_glyphs;
+                return;
+            }
+        }
+    }
+#endif
 
     // split up the item into parts that come from different font engines
     // k * 3 entries, array[k] == index in string, array[k + 1] == index in glyphs, array[k + 2] == engine index
-    QVector<uint> itemBoundaries;
-    itemBoundaries.reserve(24);
+    // Most items need only the primary engine. Share its immutable
+    // boundary triple, detaching only when a fallback is encountered.
+    static const QVector<uint> primaryBoundary = { 0, 0, 0 };
+    QVector<uint> itemBoundaries = primaryBoundary;
 
     QGlyphLayout initialGlyphs = availableGlyphs(&si);
     int nGlyphs = initialGlyphs.numGlyphs;
@@ -1489,10 +1732,18 @@ void QTextEngine::shapeText(int item) const
     }
 
     if (fontEngine->type() == QFontEngine::Multi) {
-        uint lastEngine = ~0u;
+        uint lastEngine = 0;
         for (int i = 0, glyph_pos = 0; i < itemLength; ++i, ++glyph_pos) {
             const uint engineIdx = initialGlyphs.glyphs[glyph_pos] >> 24;
+#if QT_CONFIG(harfbuzz) && defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+            // A fallback match (or a missing character) depends on the
+            // multi-engine's fallback list, not just the primary face.
+            if (engineIdx || !initialGlyphs.glyphs[glyph_pos])
+                set = nullptr;
+#endif
             if (lastEngine != engineIdx) {
+                if (i == 0)
+                    itemBoundaries.clear();
                 itemBoundaries.append(i);
                 itemBoundaries.append(glyph_pos);
                 itemBoundaries.append(engineIdx);
@@ -1510,10 +1761,6 @@ void QTextEngine::shapeText(int item) const
             if (QChar::isHighSurrogate(string[i]) && i + 1 < itemLength && QChar::isLowSurrogate(string[i + 1]))
                 ++i;
         }
-    } else {
-        itemBoundaries.append(0);
-        itemBoundaries.append(0);
-        itemBoundaries.append(0);
     }
 
     if (Q_UNLIKELY(!shapingEnabled)) {
@@ -1616,18 +1863,16 @@ void QTextEngine::shapeText(int item) const
 
     for (int i = 0; i < si.num_glyphs; ++i)
         si.width += glyphs.advances[i] * !glyphs.attributes[i].dontPrint;
+#if QT_CONFIG(harfbuzz) && defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+    // ensureSpace(itemLength) above also covers the restored glyph count.
+    if (set && si.num_glyphs <= itemLength) {
+        set->ways[set->victim].save(serial, si, string, itemLength, glyphs, logClusters(&si));
+        set->victim ^= 1;
+    }
+#endif
 }
 
 #if QT_CONFIG(harfbuzz)
-
-QT_BEGIN_INCLUDE_NAMESPACE
-
-#include "qharfbuzzng_p.h"
-#if defined(Q_OS_WIN) && HB_VERSION_MAJOR == 1 && HB_VERSION_MINOR == 7
-#include <harfbuzz/hb-ot.h>
-#endif
-
-QT_END_INCLUDE_NAMESPACE
 
 #if defined(Q_OS_WIN) && HB_VERSION_MAJOR == 1 && HB_VERSION_MINOR == 7
 // HarfBuzz 1.7 skips its legacy kern fallback even when GPOS contains
@@ -1663,13 +1908,19 @@ int QTextEngine::shapeTextWithHarfbuzzNG(const QScriptItem &si,
 {
     uint glyphs_shaped = 0;
 
-    hb_buffer_t *buffer = hb_buffer_create();
-    hb_buffer_set_unicode_funcs(buffer, hb_qt_get_unicode_funcs());
-    hb_buffer_pre_allocate(buffer, itemLength);
-    if (Q_UNLIKELY(!hb_buffer_allocation_successful(buffer))) {
-        hb_buffer_destroy(buffer);
-        return 0;
+    // Borrow the scratch buffer exclusively. A recursive shape (for
+    // instance during fallback) gets its own buffer. Keep large layouts
+    // and failed allocations out of the thread-local slot.
+    using Buffer = std::unique_ptr<hb_buffer_t, decltype(&hb_buffer_destroy)>;
+    static thread_local Buffer spare(nullptr, hb_buffer_destroy);
+    Buffer owned(itemLength <= 256 ? spare.release() : nullptr, hb_buffer_destroy);
+    if (!owned) {
+        owned.reset(hb_buffer_create());
+        hb_buffer_set_unicode_funcs(owned.get(), hb_qt_get_unicode_funcs());
     }
+    hb_buffer_t *buffer = owned.get();
+    if (Q_UNLIKELY(!hb_buffer_pre_allocate(buffer, itemLength)))
+        return 0;
 
     hb_segment_properties_t props = HB_SEGMENT_PROPERTIES_DEFAULT;
     props.direction = si.analysis.bidiLevel % 2 ? HB_DIRECTION_RTL : HB_DIRECTION_LTR;
@@ -1753,7 +2004,6 @@ int QTextEngine::shapeTextWithHarfbuzzNG(const QScriptItem &si,
 
             bool shapedOk = hb_shape_full(hb_font, buffer, features, num_features, shaper_list);
             if (Q_UNLIKELY(!shapedOk)) {
-                hb_buffer_destroy(buffer);
                 return 0;
             }
 
@@ -1764,7 +2014,6 @@ int QTextEngine::shapeTextWithHarfbuzzNG(const QScriptItem &si,
         const uint num_glyphs = hb_buffer_get_length(buffer);
         // ensure we have enough space for shaped glyphs and metrics
         if (Q_UNLIKELY(num_glyphs == 0 || !ensureSpace(glyphs_shaped + num_glyphs))) {
-            hb_buffer_destroy(buffer);
             return 0;
         }
 
@@ -1858,7 +2107,8 @@ QT_WARNING_POP
         glyphs_shaped += num_glyphs;
     }
 
-    hb_buffer_destroy(buffer);
+    if (itemLength <= 256 && glyphs_shaped <= 512 && hb_buffer_allocation_successful(buffer))
+        spare = std::move(owned);
 
     return glyphs_shaped;
 }
@@ -2142,6 +2392,101 @@ void QTextEngine::validate() const
         layoutData->string.insert(specialData->preeditPosition, specialData->preeditText);
 }
 
+#if QT_CONFIG(harfbuzz)
+namespace {
+struct PlainScripts
+{
+    uchar scripts[96];
+
+    bool init(const ushort *s, int length)
+    {
+        if (length <= 0 || length > 96)
+            return false;
+        for (int i = 0; i < length; ++i) {
+            const ushort c = s[i];
+            if ((c >= 0x20 && c <= 0x7e) || (c >= 0x4e00 && c <= 0x9fff))
+                continue;
+            // Precomposed Latin, Greek and Cyrillic letters have no bidi
+            // controls or combining boundaries. Still shape complete runs.
+            if (c > 0x052f || !QChar::isLetter(c) || QChar::direction(c) != QChar::DirL)
+                return false;
+        }
+        QUnicodeTools::initScripts(s, length, scripts);
+        return true;
+    }
+
+    int end(const ushort *s, int length, int start) const
+    {
+        int i = start + 1;
+        while (i < length && (scripts[i] == scripts[start] || s[i] == '.'))
+            ++i;
+        return i;
+    }
+};
+} // namespace
+#endif
+
+#if QT_CONFIG(harfbuzz) && defined(Q_ATOMIC_INT64_IS_SUPPORTED)
+// A plain raster label needs only glyph indices and baseline positions.
+// Reuse whole items and resolve eligible nominal runs without allocating
+// a layout. ShortShape never stores more glyphs than UTF-16 code units.
+// Fail as a unit if any run needs shaping, fallback or special handling.
+QFontEngine *qt_cachedLabel(const QFontPrivate *font, const QString &text, int *script,
+                            glyph_t *glyphs, QFixedPoint *positions, int *count)
+{
+    const auto *s = reinterpret_cast<const ushort *>(text.constData());
+    const int length = text.size();
+    PlainScripts plain;
+    if ((font->request.styleStrategy & QFont::PreferNoShaping)
+            || !qt_useHarfbuzzNG() || !plain.init(s, length))
+        return nullptr;
+
+    QFontEngine *face = nullptr;
+    quint64 serial = 0;
+    QFixed x;
+    int used = 0;
+    QScriptAnalysis analysis = {};
+    *script = plain.scripts[0];
+    for (int start = 0; start < length;) {
+        const int end = plain.end(s, length, start);
+        const int n = end - start;
+        if (n > ShortShape::Limit)
+            return nullptr;
+        analysis.script = plain.scripts[start];
+        if (!face || analysis.script != *script) {
+            auto *fe = font->engineForScript(analysis.script);
+            if (fe->type() != QFontEngine::Multi)
+                return nullptr;
+            auto *primary = static_cast<QFontEngineMulti *>(fe)->engine(0);
+            if (face && face != primary)
+                return nullptr;
+            if (!face) {
+                if (primary->type() == QFontEngine::Box)
+                    return nullptr;
+                face = primary;
+                serial = qt_shapeFontId(face);
+                if (!serial)
+                    return nullptr;
+            }
+        }
+        auto &set = ShapeSet::get(serial, s + start, n);
+        const auto *run = set.find(face, serial, QScriptItem(start, analysis), s + start, n);
+        if (!run)
+            return nullptr;
+        for (int i = 0; i < run->count; ++i) {
+            if (!run->glyphs[i] || (run->glyphs[i] >> 24) || run->attributes[i].dontPrint)
+                return nullptr;
+            glyphs[used] = run->glyphs[i];
+            positions[used++] = QFixedPoint(x, QFixed()) + run->offsets[i];
+            x += run->advances[i];
+        }
+        start = end;
+    }
+    *count = used;
+    return face;
+}
+#endif
+
 void QTextEngine::itemize() const
 {
     validate();
@@ -2155,6 +2500,29 @@ void QTextEngine::itemize() const
     const ushort *string = reinterpret_cast<const ushort *>(layoutData->string.unicode());
 
     bool rtl = isRightToLeft();
+
+    // Plain LTR labels need no bidi resolution or formatting boundaries.
+    // Let Qt's Unicode implementation assign all scripts, including the
+    // Common characters between runs. The regular shaper still handles
+    // substitutions, fallback, kerning and cluster positions.
+#if QT_CONFIG(harfbuzz)
+    if (length <= 96 && !rtl && !specialData && !block.docHandle()
+#ifndef QT_NO_RAWFONT
+        && !useRawFont
+#endif
+        && !option.flags() && fnt.d->capital == QFont::MixedCase && qt_useHarfbuzzNG()) {
+        PlainScripts plain;
+        if (plain.init(string, length)) {
+            QScriptAnalysis analysis = {};
+            layoutData->hasBidi = false;
+            for (int i = 0; i < length; i = plain.end(string, length, i)) {
+                analysis.script = plain.scripts[i];
+                layoutData->items.append(QScriptItem(i, analysis));
+            }
+            return;
+        }
+    }
+#endif
 
     QVarLengthArray<QScriptAnalysis, 4096> scriptAnalysis(length);
     QScriptAnalysis *analysis = scriptAnalysis.data();
@@ -2549,6 +2917,15 @@ QFontEngine *QTextEngine::fontEngine(const QScriptItem &si, QFixed *ascent, QFix
     QFontEngine *engine = nullptr;
     QFontEngine *scaledEngine = nullptr;
     int script = si.analysis.script;
+
+    // A caller reading the face immediately after shape() needs no font
+    // resolution, metrics or temporary QFont for a plain script item.
+    if (!ascent && !hasFormats() && si.analysis.flags != QScriptAnalysis::SmallCaps
+#ifndef QT_NO_RAWFONT
+            && !useRawFont
+#endif
+            && feCache.prevPosition == -1 && feCache.prevScript == script && feCache.prevFontEngine)
+        return feCache.prevFontEngine;
 
     QFont font = fnt;
 #ifndef QT_NO_RAWFONT

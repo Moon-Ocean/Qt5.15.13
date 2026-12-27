@@ -171,6 +171,7 @@ public:
     void drawPolygon(const QPoint *points, int pointCount, PolygonDrawMode mode) override;
 
     void drawEllipse(const QRectF &rect) override;
+    void drawRoundedRect(const QRectF &rect, qreal rx, qreal ry, Qt::SizeMode mode) override;
 
     void fillRect(const QRectF &rect, const QBrush &brush) override;
     void fillRect(const QRectF &rect, const QColor &color) override;

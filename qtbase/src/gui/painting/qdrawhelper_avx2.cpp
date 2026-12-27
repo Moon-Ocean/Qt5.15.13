@@ -52,6 +52,59 @@ enum {
     HalfPoint = 1 << 15
 };
 
+// Sweep gradients use atan(min/max) in turns within one octant. Fit
+// atan(t)/(2*pi) on [0,1] in the odd powers t..t^13 by least squares.
+// The fit error is below 1.3e-7 turns. Fall back near table transitions
+// to allow for both the approximation and single-precision rounding.
+void qt_conical_avx2(uint *dst, const QGradientData &gradient, double x, double y, int count)
+{
+    const auto exact = [&](double u) {
+        return qt_gradient_pixel(&gradient, 1 - (std::atan2(y, u) + gradient.conical.angle) * (M_1_PI / 2));
+    };
+    const auto ay = _mm256_set1_ps(float(qAbs(y)));
+    const auto offset = _mm256_set1_ps(float(1 - gradient.conical.angle * (M_1_PI / 2)));
+    const auto sign = _mm256_set1_ps(y < 0 ? -0.0f : 0.0f);
+    const auto half = _mm256_set1_ps(0.5f);
+    const auto indices = _mm256_set1_epi32(GRADIENT_STOPTABLE_SIZE - 1);
+    const auto lanes = _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7);
+    int i = 0;
+    for (; i + 8 <= count; i += 8) {
+        const auto sx = _mm256_add_ps(_mm256_set1_ps(float(x + i)), lanes);
+        const auto ax = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), sx);
+        const auto t = _mm256_div_ps(_mm256_min_ps(ax, ay), _mm256_max_ps(ax, ay));
+        const auto s = _mm256_mul_ps(t, t);
+        auto p = _mm256_set1_ps(0.00113824904f);
+        const auto step = [&](float k) { p = _mm256_add_ps(_mm256_mul_ps(s, p), _mm256_set1_ps(k)); };
+        step(-0.00550905935f);
+        step(0.01285407294f);
+        step(-0.02115847063f);
+        step(0.03154978549f);
+        step(-0.05302885459f);
+        step(0.15915440034f);
+        p = _mm256_mul_ps(t, p);
+        p = _mm256_blendv_ps(p, _mm256_sub_ps(_mm256_set1_ps(0.25f), p), _mm256_cmp_ps(ax, ay, _CMP_LT_OQ));
+        p = _mm256_blendv_ps(p, _mm256_sub_ps(half, p), sx);
+        const auto v = _mm256_sub_ps(offset, _mm256_xor_ps(p, sign));
+        const auto z = _mm256_add_ps(half, _mm256_mul_ps(v, _mm256_set1_ps(GRADIENT_STOPTABLE_SIZE - 1)));
+        const auto index = _mm256_and_si256(_mm256_cvttps_epi32(z), indices);
+        const auto colors = _mm256_i32gather_epi32(reinterpret_cast<const int *>(gradient.colorTable32), index, 4);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), colors);
+        const auto f = _mm256_sub_ps(z, _mm256_floor_ps(z));
+        const auto nearEdge = _mm256_cmp_ps(_mm256_min_ps(f, _mm256_sub_ps(_mm256_set1_ps(1), f)),
+                                             _mm256_set1_ps(0.001f), _CMP_LT_OQ);
+        // A float origin plus a lane index can lose its fractional
+        // part near zero. Re-evaluate the one group crossing the axis.
+        if (_mm256_movemask_ps(nearEdge) || (x + i < 0 && x + i > -8)) {
+            const int mask = (x + i < 0 && x + i > -8) ? 255 : _mm256_movemask_ps(nearEdge);
+            for (int j = 0; j < 8; ++j)
+                if (mask & (1 << j))
+                    dst[i + j] = exact(x + i + j);
+        }
+    }
+    for (; i < count; ++i)
+        dst[i] = exact(x + i);
+}
+
 // Vectorized blend functions:
 
 // See BYTE_MUL_SSE2 for details.
@@ -79,6 +132,33 @@ BYTE_MUL_AVX2(__m256i &pixelVector, __m256i alphaChannel, __m256i colorMask, __m
 void qt_blitLcdMask_avx2(uchar *dst, int stride, const uchar *bits, int bpl,
                          int width, int height, QRgb color)
 {
+    // With black ink on white or white on black the per-channel mix is
+    // exactly the mask or its complement. Test the actual destination
+    // before writing, including alpha and pixels touched by earlier glyphs.
+    Q_ASSERT(width >= 8);
+    if ((color == 0xff000000 || color == 0xffffffff) && width <= 16) {
+        const auto alpha = _mm256_set1_epi32(0xff000000);
+        const auto paper = _mm256_set1_epi32(color ^ 0x00ffffff);
+        const int offset = (width - 8) * 4;
+        while (height > 0) {
+            const auto first = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst));
+            const auto last = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst + offset));
+            const auto same = _mm256_or_si256(_mm256_xor_si256(first, paper), _mm256_xor_si256(last, paper));
+            if (!_mm256_testz_si256(same, same))
+                break;
+            const auto apply = [&](int x) {
+                const auto coverage = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(bits + x));
+                const auto pixels = _mm256_or_si256(alpha, _mm256_xor_si256(coverage, paper));
+                _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + x), pixels);
+            };
+            apply(0);
+            apply(offset);
+            if (!--height)
+                return;
+            dst += stride;
+            bits += bpl;
+        }
+    }
     // Center the two colors at 128. With complementary weights the signed
     // sum fits in 16 bits, so maddubs cannot saturate. Undo the bias before
     // rounding in exactly the same way as the scalar LCD blitter.
@@ -101,24 +181,35 @@ void qt_blitLcdMask_avx2(uchar *dst, int stride, const uchar *bits, int bpl,
                                 : _mm256_loadu_si256(reinterpret_cast<const __m256i *>(row + x));
             const auto a = last ? _mm256_maskload_epi32(reinterpret_cast<const int *>(src + x), tail)
                                 : _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + x));
-            const auto bg = _mm256_xor_si256(d, bias);
-            const auto inv = _mm256_xor_si256(a, _mm256_set1_epi8(-1));
-            const auto lo = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(inv, a), _mm256_unpacklo_epi8(bg, ink));
-            const auto hi = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(inv, a), _mm256_unpackhi_epi8(bg, ink));
-            auto result = _mm256_packus_epi16(round(lo), round(hi));
-            // For translucent targets Qt rounds the two terms separately.
-            if (!_mm256_testc_si256(d, last ? _mm256_and_si256(alpha, tail) : alpha)) {
+            const auto lcd = [&] {
+                const auto bg = _mm256_xor_si256(d, bias);
+                const auto inv = _mm256_xor_si256(a, _mm256_set1_epi8(-1));
+                const auto lo = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(inv, a), _mm256_unpacklo_epi8(bg, ink));
+                const auto hi = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(inv, a), _mm256_unpackhi_epi8(bg, ink));
+                return _mm256_packus_epi16(round(lo), round(hi));
+            };
+            __m256i result;
+            if (_mm256_testc_si256(d, last ? _mm256_and_si256(alpha, tail) : alpha)) {
+                result = lcd();
+            } else {
+                // Translucent pixels use one coverage value and round each
+                // term independently. Only mixed blocks also need LCD.
                 const auto gray = _mm256_shuffle_epi8(a, _mm256_setr_epi8(
                         3, -1, 3, -1, 7, -1, 7, -1, 11, -1, 11, -1, 15, -1, 15, -1,
                         3, -1, 3, -1, 7, -1, 7, -1, 11, -1, 11, -1, 15, -1, 15, -1));
-                auto foreground = _mm256_set1_epi32(color);
                 auto background = d;
                 const auto max = _mm256_set1_epi16(255);
                 const auto half = _mm256_set1_epi16(128);
-                BYTE_MUL_AVX2(foreground, gray, max, half);
                 BYTE_MUL_AVX2(background, _mm256_sub_epi16(max, gray), max, half);
+                auto foreground = _mm256_set1_epi32(color);
+                if (color == 0xff000000)
+                    foreground = _mm256_slli_epi32(gray, 24);
+                else
+                    BYTE_MUL_AVX2(foreground, gray, max, half);
+                result = _mm256_add_epi8(foreground, background);
                 const auto opaque = _mm256_cmpeq_epi32(_mm256_and_si256(d, alpha), alpha);
-                result = _mm256_blendv_epi8(_mm256_add_epi8(foreground, background), result, opaque);
+                if (!_mm256_testz_si256(opaque, opaque))
+                    result = _mm256_blendv_epi8(result, lcd(), opaque);
             }
             if (last)
                 _mm256_maskstore_epi32(reinterpret_cast<int *>(row + x), tail, result);
@@ -435,6 +526,213 @@ void qt_memfill32_avx2(quint32 *dest, quint32 value, qsizetype count)
         --count;
     }
     qt_memfillXX_avx2(reinterpret_cast<uchar *>(dest), _mm256_set1_epi32(value), count * sizeof(quint32));
+}
+
+// Unaligned stores avoid a per-line scalar alignment prologue for short
+// runs. Overlapping the last vector is safe only for an opaque overwrite.
+static inline void fillOpaqueRun(uint *dst, __m256i value, int n)
+{
+    while (n >= 32) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), value);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 8), value);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 16), value);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 24), value);
+        dst += 32;
+        n -= 32;
+    }
+    if (n >= 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), value);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + 8), value);
+        dst += 16;
+        n -= 16;
+    }
+    if (n >= 8)
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), value);
+    if (n & 7)
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + (n - 8)), value);
+}
+
+void qt_solidRectRows_avx2(uchar *base, int stride, int width, int height, uint color, int l, int r)
+{
+    Q_ASSERT(width >= 8);
+    const auto v = _mm256_set1_epi32(color);
+    if (!(l | r)) {
+        for (int i = 0; i < height; ++i)
+            fillOpaqueRun(reinterpret_cast<uint *>(base + i * qsizetype(stride)), v, width);
+        return;
+    }
+    const uint a = BYTE_MUL(color, l), b = BYTE_MUL(color, r);
+    // Read both edges first. A page-aligned pitch otherwise creates false
+    // dependencies between reads and writes at equal offsets on adjacent rows.
+    for (int first = 0; first < height; first += 64) {
+        const int n = qMin(height - first, 64);
+        alignas(32) uint left[64], right[64];
+        for (int i = 0; i < n; ++i) {
+            const auto *dst = reinterpret_cast<const uint *>(base + (first + i) * qsizetype(stride));
+            if (l)
+                left[i] = dst[-1];
+            if (r)
+                right[i] = dst[width];
+        }
+        const auto apply = [=](uint *pixels, int weight, uint ink) {
+            const auto mask = _mm256_set1_epi16(255);
+            const auto half = _mm256_set1_epi16(128);
+            const auto scale = _mm256_set1_epi16(255 - weight);
+            const auto fill = _mm256_set1_epi32(ink);
+            int i = 0;
+            for (; i + 8 <= n; i += 8) {
+                auto *address = reinterpret_cast<__m256i *>(pixels + i);
+                auto p = _mm256_load_si256(address);
+                BYTE_MUL_AVX2(p, scale, mask, half);
+                _mm256_store_si256(address, _mm256_add_epi8(p, fill));
+            }
+            for (; i < n; ++i)
+                pixels[i] = ink + BYTE_MUL(pixels[i], 255 - weight);
+        };
+        if (l)
+            apply(left, l, a);
+        if (r)
+            apply(right, r, b);
+        for (int i = 0; i < n; ++i) {
+            auto *dst = reinterpret_cast<uint *>(base + (first + i) * qsizetype(stride));
+            if (l)
+                dst[-1] = left[i];
+            fillOpaqueRun(dst, v, width);
+            if (r)
+                dst[width] = right[i];
+        }
+    }
+}
+
+void qt_opaqueSpans_avx2(uchar *base, int stride, const QSpan *spans, int count, uint color)
+{
+    const auto v = _mm256_set1_epi32(color);
+    for (int i = 0; i < count; ++i) {
+        const int n = spans[i].len;
+        uint *dst = reinterpret_cast<uint *>(base + qsizetype(spans[i].y) * stride) + spans[i].x;
+        if (n >= 8)
+            fillOpaqueRun(dst, v, n);
+        else
+            for (int x = 0; x < n; ++x)
+                dst[x] = color;
+    }
+}
+
+// Multiply and Screen on premultiplied channels. Match qt_div_255's
+// rounding, including the separate complement calculation for alpha.
+template<bool screen>
+static inline __m256i blendSeparable(__m256i d, __m256i s)
+{
+    const auto full = _mm256_set1_epi16(255);
+    const auto div255 = [](__m256i x) {
+        return _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(x,
+                _mm256_srli_epi16(x, 8)), _mm256_set1_epi16(128)), 8);
+    };
+    const auto invD = _mm256_sub_epi16(full, d);
+    const auto invS = _mm256_sub_epi16(full, s);
+    const auto over = _mm256_sub_epi16(full, div255(_mm256_mullo_epi16(invD, invS)));
+    if (screen)
+        return over;
+    const auto alpha = [](__m256i x) {
+        return _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(x, 0xff), 0xff);
+    };
+    const auto sum = _mm256_add_epi16(_mm256_mullo_epi16(s, d),
+            _mm256_add_epi16(_mm256_mullo_epi16(s, alpha(invD)), _mm256_mullo_epi16(d, alpha(invS))));
+    return _mm256_blend_epi16(div255(sum), over, 0x88);
+}
+
+extern void QT_FASTCALL comp_func_Multiply(uint *Q_DECL_RESTRICT, const uint *Q_DECL_RESTRICT, int, uint);
+extern void QT_FASTCALL comp_func_Screen(uint *, const uint *, int, uint);
+
+// Porter-Duff masks on premultiplied pixels. Preserve the two separate
+// rounding steps for partial coverage and the combined product for XOR.
+template<QPainter::CompositionMode mode>
+static inline __m256i maskPixels(__m256i dst, __m256i src, uint opacity)
+{
+    const auto full = _mm256_set1_epi16(255);
+    const auto alpha = [](__m256i pixel) {
+        return _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(pixel, 0xff), 0xff);
+    };
+    const auto div255 = [](__m256i x) {
+        return _mm256_srli_epi16(_mm256_add_epi16(_mm256_add_epi16(x, _mm256_srli_epi16(x, 8)),
+                                                 _mm256_set1_epi16(128)), 8);
+    };
+    if (mode == QPainter::CompositionMode_Xor) {
+        if (opacity != 255)
+            src = div255(_mm256_mullo_epi16(src, _mm256_set1_epi16(short(opacity))));
+        const auto left = _mm256_mullo_epi16(src, _mm256_sub_epi16(full, alpha(dst)));
+        const auto right = _mm256_mullo_epi16(dst, _mm256_sub_epi16(full, alpha(src)));
+        return div255(_mm256_add_epi16(left, right));
+    }
+    auto mask = alpha(src);
+    if (mode == QPainter::CompositionMode_DestinationOut)
+        mask = _mm256_sub_epi16(full, mask);
+    if (opacity != 255)
+        mask = _mm256_add_epi16(div255(_mm256_mullo_epi16(mask, _mm256_set1_epi16(short(opacity)))),
+                                _mm256_set1_epi16(short(255 - opacity)));
+    return div255(_mm256_mullo_epi16(dst, mask));
+}
+
+template<QPainter::CompositionMode mode>
+static void maskRow(uint *dst, const uint *src, int n, uint opacity, CompositionFunction tail)
+{
+    const auto zero = _mm256_setzero_si256();
+    int i = 0;
+    for (; i <= n - 8; i += 8) {
+        const auto d = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst + i));
+        const auto s = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+        const auto lo = maskPixels<mode>(_mm256_unpacklo_epi8(d, zero), _mm256_unpacklo_epi8(s, zero), opacity);
+        const auto hi = maskPixels<mode>(_mm256_unpackhi_epi8(d, zero), _mm256_unpackhi_epi8(s, zero), opacity);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm256_packus_epi16(lo, hi));
+    }
+    if (i < n)
+        tail(dst + i, src + i, n - i, opacity);
+}
+
+void QT_FASTCALL comp_func_DestinationIn_avx2(uint *dst, const uint *src, int n, uint opacity)
+{
+    extern void QT_FASTCALL comp_func_DestinationIn(uint *Q_DECL_RESTRICT, const uint *Q_DECL_RESTRICT, int, uint);
+    maskRow<QPainter::CompositionMode_DestinationIn>(dst, src, n, opacity, comp_func_DestinationIn);
+}
+
+void QT_FASTCALL comp_func_DestinationOut_avx2(uint *dst, const uint *src, int n, uint opacity)
+{
+    extern void QT_FASTCALL comp_func_DestinationOut(uint *Q_DECL_RESTRICT, const uint *Q_DECL_RESTRICT, int, uint);
+    maskRow<QPainter::CompositionMode_DestinationOut>(dst, src, n, opacity, comp_func_DestinationOut);
+}
+
+void QT_FASTCALL comp_func_XOR_avx2(uint *dst, const uint *src, int n, uint opacity)
+{
+    extern void QT_FASTCALL comp_func_XOR(uint *Q_DECL_RESTRICT, const uint *Q_DECL_RESTRICT, int, uint);
+    maskRow<QPainter::CompositionMode_Xor>(dst, src, n, opacity, comp_func_XOR);
+}
+
+template<bool screen>
+static void blendSeparableRow(uint *dst, const uint *src, int length, uint opacity)
+{
+    int i = 0;
+    if (opacity == 255) {
+        const auto zero = _mm256_setzero_si256();
+        for (; i <= length - 8; i += 8) {
+            const auto d = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst + i));
+            const auto s = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+            const auto lo = blendSeparable<screen>(_mm256_unpacklo_epi8(d, zero), _mm256_unpacklo_epi8(s, zero));
+            const auto hi = blendSeparable<screen>(_mm256_unpackhi_epi8(d, zero), _mm256_unpackhi_epi8(s, zero));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm256_packus_epi16(lo, hi));
+        }
+    }
+    if (i < length)
+        (screen ? comp_func_Screen : comp_func_Multiply)(dst + i, src + i, length - i, opacity);
+}
+
+void QT_FASTCALL comp_func_Multiply_avx2(uint *dst, const uint *src, int n, uint opacity)
+{
+    blendSeparableRow<false>(dst, src, n, opacity);
+}
+
+void QT_FASTCALL comp_func_Screen_avx2(uint *dst, const uint *src, int n, uint opacity)
+{
+    blendSeparableRow<true>(dst, src, n, opacity);
 }
 
 void QT_FASTCALL comp_func_SourceOver_avx2(uint *destPixels, const uint *srcPixels, int length, uint const_alpha)

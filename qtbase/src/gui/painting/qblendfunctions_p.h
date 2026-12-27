@@ -149,7 +149,7 @@ void qt_scale_image_16bit(uchar *destPixels, int dbpl,
     }
 }
 
-template <typename T> void qt_scale_image_32bit(uchar *destPixels, int dbpl,
+template <bool CopyRows = false, typename T> void qt_scale_image_32bit(uchar *destPixels, int dbpl,
                                                 const uchar *srcPixels, int sbpl, int srch,
                                                 const QRectF &targetRect,
                                                 const QRectF &srcRect,
@@ -216,6 +216,13 @@ template <typename T> void qt_scale_image_32bit(uchar *destPixels, int dbpl,
     if (xend < 0 || xend >= (int)(sbpl/sizeof(quint32)))
         --w;
 
+    // With a fully opaque overwrite, repeated nearest-neighbour rows
+    // can reuse the first expansion. Keep the original 16.16 sampling.
+    const quintptr from = quintptr(srcPixels), to = quintptr(dst);
+    const bool reuse = CopyRows && w >= 32 && h > 1 && iy >= 0 && iy <= 32768
+            && dbpl > 0 && sbpl > 0 && (from <= to
+                ? to - from >= quintptr(sbpl) * srch
+                : from - to >= quintptr(dbpl) * h);
     while (h--) {
         const uint *src = (const quint32 *) (srcPixels + (srcy >> 16) * sbpl);
         quint32 srcx = basex;
@@ -225,8 +232,18 @@ template <typename T> void qt_scale_image_32bit(uchar *destPixels, int dbpl,
             srcx += ix;
         }
         blender.flush(&dst[x]);
+        const quint32 *expanded = dst;
+        const quint32 row = srcy >> 16;
         dst = (quint32 *)(((uchar *) dst) + dbpl);
         srcy += iy;
+        if (reuse) {
+            while (h > 0 && (srcy >> 16) == row) {
+                memcpy(dst, expanded, size_t(w) * sizeof(quint32));
+                dst = (quint32 *)(((uchar *) dst) + dbpl);
+                srcy += iy;
+                --h;
+            }
+        }
     }
 }
 

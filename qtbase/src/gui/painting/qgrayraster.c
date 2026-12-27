@@ -189,6 +189,14 @@ typedef ptrdiff_t  QT_FT_PtrDist;
 #include <qcompilerdetection.h>
 
 #include <stdlib.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#define GRAY_INLINE __forceinline
+#elif defined(__GNUC__)
+#define GRAY_INLINE __inline__ __attribute__((always_inline))
+#else
+#define GRAY_INLINE
+#endif
 #include <stdio.h>
 
 #define QT_FT_UNUSED( x )  (void) x
@@ -303,6 +311,8 @@ QT_FT_END_STMNT
     int     invalid;
 
     TDenseCell* dense;
+    unsigned int* block_map;
+    int block_stride;
     PCell   cells;
     QT_FT_PtrDist     max_cells;
     QT_FT_PtrDist     num_cells;
@@ -460,7 +470,7 @@ QT_FT_END_STMNT
   }
 
 
-  static void
+  static GRAY_INLINE void
   gray_record_cell( RAS_ARG )
   {
     if ( ras.area | ras.cover )
@@ -468,8 +478,22 @@ QT_FT_END_STMNT
       PCell  cell;
       if ( ras.dense )
       {
-        /* Column zero collects the winding contribution left of the clip. */
-        TDenseCell* dst = ras.dense + ras.ey * (ras.count_ex + 1) + (ras.ex + 1);
+        /* Column zero collects winding left of the clip. The bit map
+           distinguishes initialized cells from unused scratch space. */
+        const unsigned int column = (unsigned int)(ras.ex + 1);
+        TDenseCell* dst = ras.dense + ras.ey * (ras.count_ex + 1) + column;
+        if ( ras.block_map )
+        {
+          const unsigned int bit = 1u << (column & 31);
+          unsigned int* word = ras.block_map + ras.ey * ras.block_stride + (column >> 5);
+          if ( !(*word & bit) )
+          {
+            *word |= bit;
+            dst->area = ras.area;
+            dst->cover = ras.cover;
+            return;
+          }
+        }
         dst->area += ras.area;
         dst->cover += ras.cover;
         return;
@@ -487,7 +511,7 @@ QT_FT_END_STMNT
   /*                                                                       */
   /* Set the current cell to a new position.                               */
   /*                                                                       */
-  static void
+  static GRAY_INLINE void
   gray_set_cell( RAS_ARG_ TCoord  ex,
                           TCoord  ey )
   {
@@ -677,9 +701,22 @@ QT_FT_END_STMNT
     dy = to_y - ras.y;
 
     /* perform vertical clipping */
-    if ( ( ey1 >= ras.max_ey && ey2 >= ras.max_ey ) ||
+    if ( ( ey1 >= ras.min_ey + ras.count_ey && ey2 >= ras.min_ey + ras.count_ey ) ||
          ( ey1 <  ras.min_ey && ey2 <  ras.min_ey ) )
       goto End;
+
+    if ( ras.block_map )
+    {
+      /* Right of the clip no sample is affected. On the left we need
+         just the change in winding, equivalent to a vertical edge. */
+      if ( TRUNC(ras.x) >= ras.max_ex && TRUNC(to_x) >= ras.max_ex )
+      {
+        gray_set_cell( RAS_VAR_ ras.max_ex, ey2 );
+        goto End;
+      }
+      if ( TRUNC(ras.x) < ras.min_ex && TRUNC(to_x) < ras.min_ex )
+        dx = 0;
+    }
 
     /* everything is on a single scanline */
     if ( ey1 == ey2 )
@@ -787,10 +824,27 @@ QT_FT_END_STMNT
     {
       p     = ONE_PIXEL * dx;
       QT_FT_DIV_MOD( int, p, dy, lift, rem );
+      /* Jump to the first visible row using the same quotient and
+         remainder as the incremental walk. A band must not change the
+         subpixel phase of a long edge crossing its top or bottom. */
+      if ( ras.block_map && (ey1 < ras.min_ey || ey1 >= ras.min_ey + ras.count_ey) )
+      {
+        const TCoord rows = incr > 0 ? ras.min_ey - ey1 : ey1 - ras.min_ey - ras.count_ey + 1;
+        if ( rows > 0 )
+        {
+          const long long phase = mod + (long long)rows * rem;
+          x += (TPos)((long long)rows * lift + phase / dy);
+          mod = (TCoord)(phase % dy);
+          ey1 += rows * incr;
+          gray_set_cell( RAS_VAR_ TRUNC( x ), ey1 );
+        }
+      }
       mod -= (int)dy;
 
       while ( ey1 != ey2 )
       {
+        if ( ras.block_map && (ey1 < ras.min_ey || ey1 >= ras.min_ey + ras.count_ey) )
+          goto End;
         delta = lift;
         mod  += rem;
         if ( mod >= 0 )
@@ -1234,7 +1288,7 @@ QT_FT_END_STMNT
   }
 
 
-  static int
+  static GRAY_INLINE int
   gray_coverage( TPos area, int flags )
   {
     int coverage;
@@ -1704,6 +1758,68 @@ QT_FT_END_STMNT
   }
 
 
+  static GRAY_INLINE int
+  gray_lowest_bit( unsigned int bits )
+  {
+#if defined(_MSC_VER)
+    unsigned long index;
+    _BitScanForward( &index, bits );
+    return (int)index;
+#elif defined(__GNUC__)
+    return __builtin_ctz( bits );
+#else
+    int index = 0;
+    while ( !(bits & 1) ) { bits >>= 1; ++index; }
+    return index;
+#endif
+  }
+
+  static void
+  gray_sweep_blocks( RAS_ARG )
+  {
+    TPos y;
+    for ( y = 0; y < ras.count_ey; ++y )
+    {
+      const unsigned int* row = ras.block_map + y * ras.block_stride;
+      TCoord cover = 0, x = 0;
+      int i;
+      for ( i = 0; i < ras.block_stride; ++i )
+      {
+        unsigned int bits = row[i];
+        while ( bits )
+        {
+          const int j = gray_lowest_bit( bits );
+          const TDenseCell* cell = ras.dense + y * (ras.count_ex + 1) + i * 32 + j;
+          /* The first column accumulates winding left of the clip. */
+          const int col = i * 32 + j - 1;
+          const TCoord next = cover + cell->cover;
+          const TArea area = next * ( ONE_PIXEL * 2 ) - cell->area;
+          /* Interior crossings of a non-zero fill frequently leave the
+             previous run, this cell and the next run fully covered.
+             Let the next visible edge flush one continuous span. */
+          if ( !( ras.outline.flags & QT_FT_OUTLINE_EVEN_ODD_FILL ) &&
+               ( cover >= ONE_PIXEL || cover <= -ONE_PIXEL ) &&
+               ( next >= ONE_PIXEL || next <= -ONE_PIXEL ) &&
+               ( area >= 2 * ONE_PIXEL * ONE_PIXEL || area <= -2 * ONE_PIXEL * ONE_PIXEL ) )
+          {
+            cover = next;
+            bits &= bits - 1;
+            continue;
+          }
+          if ( cover && col > x )
+            gray_hline( RAS_VAR_ x, y, cover * ( ONE_PIXEL * 2 ), col - x );
+          cover = next;
+          if ( area && col >= 0 )
+            gray_hline( RAS_VAR_ col, y, area, 1 );
+          x = col + 1;
+          bits &= bits - 1;
+        }
+      }
+      if ( cover && x < ras.count_ex )
+        gray_hline( RAS_VAR_ x, y, cover * ( ONE_PIXEL * 2 ), ras.count_ex - x );
+    }
+  }
+
   /* Wide LCD outlines put thousands of edges on one scanline. Direct
      indexing avoids repeated sorted-list scans. Keep the same coverage
      calculation and span merging as gray_sweep. */
@@ -1744,6 +1860,7 @@ QT_FT_END_STMNT
     ras.max_ex = ras.count_ex = width;
     ras.max_ey = ras.count_ey = height;
     ras.invalid = 1;
+    ras.block_map = NULL;
     ras.dense = (TDenseCell *)calloc((width + 1) * height, sizeof(TDenseCell));
     if (!ras.dense)
       return 0;
@@ -1807,16 +1924,34 @@ QT_FT_END_STMNT
     ras.count_ey = ras.max_ey - ras.min_ey;
 
     ras.dense = NULL;
+    ras.block_map = NULL;
     if ( dense && ras.count_ex > 0 && ras.count_ey > 0 )
     {
       /* Limit the scratch buffer to 8 MiB on Windows. Large masks use
          several horizontal bands rather than reverting to linked lists. */
       const TPos rows = 1048576L / (ras.count_ex + 1);
-      const TPos height = rows < ras.count_ey ? rows : ras.count_ey;
+      TPos height = rows < ras.count_ey ? rows : ras.count_ey;
       if ( height > 0 )
       {
         const TPos stride = ras.count_ex + 1;
-        ras.dense = (TDenseCell*)malloc( stride * height * sizeof(TDenseCell) );
+        /* Reuse caller storage if it holds a useful band. Larger outlines
+           are split by rows without allocating a full image-sized mask. */
+        const int words = (int)((stride + 31) / 32);
+        const size_t row_bytes = stride * sizeof(TDenseCell) + words * sizeof(unsigned int);
+        const TPos capacity = (TPos)(ras.buffer_size / row_bytes);
+        /* Reuse the caller's storage for smaller patches too, provided
+           the entire patch fits without additional band passes. */
+        if ( (stride * height >= 16384 && capacity >= 32) ||
+             (stride * height >= 2048 && capacity >= height) )
+        {
+          if ( height > capacity )
+            height = capacity;
+          ras.dense = (TDenseCell*)ras.buffer;
+          ras.block_stride = words;
+          ras.block_map = (unsigned int*)(ras.dense + stride * height);
+        }
+        else
+          ras.dense = (TDenseCell*)malloc( stride * height * sizeof(TDenseCell) );
         if ( ras.dense )
         {
           int error = 0;
@@ -1826,14 +1961,22 @@ QT_FT_END_STMNT
             if ( ras.count_ey > height )
               ras.count_ey = height;
 
-            QT_FT_MEM_SET( ras.dense, 0, stride * ras.count_ey * sizeof(TDenseCell) );
+            if ( ras.block_map )
+              QT_FT_MEM_SET( ras.block_map, 0, ras.block_stride * ras.count_ey * sizeof(unsigned int) );
+            else
+              QT_FT_MEM_SET( ras.dense, 0, stride * ras.count_ey * sizeof(TDenseCell) );
             ras.invalid = 1;
             error = gray_convert_glyph_inner( RAS_VAR );
             if ( error )
               break;
-            gray_sweep_dense( RAS_VAR_ NULL );
+            if ( ras.block_map )
+              gray_sweep_blocks( RAS_VAR );
+            else
+              gray_sweep_dense( RAS_VAR_ NULL );
           }
-          free( ras.dense );
+          if ( !ras.block_map )
+            free( ras.dense );
+          ras.block_map = NULL;
           ras.dense = NULL;
           if ( error )
             return error;

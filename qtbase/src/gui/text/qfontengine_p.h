@@ -512,6 +512,7 @@ protected:
     virtual QFontEngine *loadEngine(int at);
 
 private:
+    glyph_t fallbackGlyph(uint code);
     QVector<QFontEngine *> m_engines;
     QStringList m_fallbackFamilies;
     const int m_script;

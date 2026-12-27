@@ -48,11 +48,16 @@
 #include <QtGui/private/qhighdpiscaling_p.h>
 
 #include <QtCore/qmath.h>
+#include <QtCore/qcache.h>
+#include <QtCore/qbitarray.h>
 #include <QtCore/qscopeguard.h>
 #include <QtCore/QDebug>
 #include <QtCore/QFile>
 #include <QtCore/QtEndian>
 #include <QtCore/QThreadStorage>
+#if QT_CONFIG(thread)
+#  include <QtCore/qthreadpool.h>
+#endif
 #include <QtCore/private/qsystemlibrary_p.h>
 #include <QtCore/private/qwinregistry_p.h>
 
@@ -61,6 +66,12 @@
 #if !defined(QT_NO_DIRECTWRITE)
 #  if defined(QT_USE_DIRECTWRITE2)
 #    include <dwrite_2.h>
+#    if defined(_MSC_VER) && defined(NTDDI_WIN10_RS4) && defined(__has_include)
+#      if __has_include(<dwrite_3.h>)
+#        include <dwrite_3.h>
+#        define QT_HAS_DWRITE_FAMILY_MODEL
+#      endif
+#    endif
 #  else
 #    include <dwrite.h>
 #  endif
@@ -87,7 +98,7 @@ static inline DWriteCreateFactoryType resolveDWriteCreateFactory()
     return reinterpret_cast<DWriteCreateFactoryType>(result);
 }
 
-static void createDirectWriteFactory(IDWriteFactory **factory)
+static void createDirectWriteFactory(IDWriteFactory **factory, DWRITE_FACTORY_TYPE type)
 {
     *factory = nullptr;
 
@@ -97,17 +108,52 @@ static void createDirectWriteFactory(IDWriteFactory **factory)
 
     IUnknown *result = NULL;
 #if defined(QT_USE_DIRECTWRITE2)
-    dWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory2), &result);
+    dWriteCreateFactory(type, __uuidof(IDWriteFactory2), &result);
 #endif
 
     if (result == NULL) {
-        if (FAILED(dWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), &result))) {
+        if (FAILED(dWriteCreateFactory(type, __uuidof(IDWriteFactory), &result))) {
             qErrnoWarning("DWriteCreateFactory failed");
             return;
         }
     }
 
     *factory = static_cast<IDWriteFactory *>(result);
+}
+
+// A shared DirectWrite font face can yield different edge coverages
+// depending on masks recently rasterized by other processes. Isolating
+// only CreateGlyphRunAnalysis is insufficient. Keep the faces, custom
+// loaders and analyses on one factory across all Qt rendering threads.
+namespace {
+struct IsolatedFontFactory
+{
+    IsolatedFontFactory() { createDirectWriteFactory(&factory, DWRITE_FACTORY_TYPE_ISOLATED); }
+    ~IsolatedFontFactory() { if (factory) factory->Release(); }
+    IDWriteFactory *factory = nullptr;
+};
+}
+Q_GLOBAL_STATIC(IsolatedFontFactory, isolatedFontFactory)
+
+static bool useIsolatedDirectWriteFactory()
+{
+    static const bool isolate = qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical"
+            && qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto"
+            && qgetenv("PIXPIN_QT_FONT_EDGES") != "gray";
+    return isolate;
+}
+
+static void createDirectWriteFactory(IDWriteFactory **factory)
+{
+    if (useIsolatedDirectWriteFactory()) {
+        const auto *cache = isolatedFontFactory();
+        if (cache && cache->factory) {
+            cache->factory->AddRef();
+            *factory = cache->factory;
+            return;
+        }
+    }
+    createDirectWriteFactory(factory, DWRITE_FACTORY_TYPE_SHARED);
 }
 
 static inline bool useDirectWrite(QFont::HintingPreference hintingPreference,
@@ -465,8 +511,11 @@ namespace {
         OUT void **fragmentContext)
     {
         *fragmentContext = NULL;
-        if (fileOffset + fragmentSize <= quint64(m_fontData.size())) {
-            *fragmentStart = m_fontData.data() + fileOffset;
+        // Concurrent glyph analyses may read the same stream. Never detach
+        // its buffer while DirectWrite holds a pointer to an earlier fragment.
+        const quint64 size = quint64(m_fontData.size());
+        if (fileOffset <= size && fragmentSize <= size - fileOffset) {
+            *fragmentStart = m_fontData.constData() + fileOffset;
             return S_OK;
         } else {
             *fragmentStart = NULL;
@@ -843,7 +892,8 @@ enum PlatformFieldValue {
     PlatformId_Microsoft = 3
 };
 
-QFontNames qt_getCanonicalFontNames(const uchar *table, quint32 bytes)
+QFontNames qt_getCanonicalFontNames(const uchar *table, quint32 bytes,
+                                     QString *localName = nullptr, QString *localStyle = nullptr)
 {
     QFontNames out;
     const int NameRecordSize = 12;
@@ -877,6 +927,7 @@ QFontNames qt_getCanonicalFontNames(const uchar *table, quint32 bytes)
     PlatformIdType idStatus[4] = { NotFound, NotFound, NotFound, NotFound };
     int ids[4] = { -1, -1, -1, -1 };
 
+    const LANGID locale = localName && localStyle ? GetUserDefaultLangID() : 0;
     for (int i = 0; i < count; ++i) {
         // search for the correct name entries
 
@@ -914,6 +965,11 @@ QFontNames qt_getCanonicalFontNames(const uchar *table, quint32 bytes)
         if (DWORD(string_offset + offset + length) > bytes)
             continue;
 
+        if (locale && platform_id == PlatformId_Microsoft && language_id == locale
+                && (encoding_id == 0 || encoding_id == 1) && (name_id == FamilyId || name_id == StyleId)) {
+            *(name_id == FamilyId ? localName : localStyle) =
+                    readName(true, table + string_offset + offset, length);
+        }
         if ((platform_id == PlatformId_Microsoft
             && (encoding_id == 0 || encoding_id == 1))
             && ((language_id & 0x3ff) == MS_LangIdEnglish
@@ -952,90 +1008,52 @@ QFontNames qt_getCanonicalFontNames(const uchar *table, quint32 bytes)
 
 } // namespace
 
-QString qt_getEnglishName(const QString &familyName, bool includeStyle)
+static QFontNames readFontNames(HDC dc, const LOGFONT &lf, QByteArray &buffer)
 {
-    QString i18n_name;
-    QString faceName = familyName;
-    faceName.truncate(LF_FACESIZE - 1);
+    if (!dc)
+        return {};
+    HFONT font = CreateFontIndirect(&lf);
+    if (!font)
+        return {};
+    const auto deleteFont = qScopeGuard([font] { DeleteObject(font); });
+    const HGDIOBJ previous = SelectObject(dc, font);
+    if (!previous || previous == HGDI_ERROR)
+        return {};
+    const auto restore = qScopeGuard([dc, previous] { SelectObject(dc, previous); });
 
-    HDC hdc = GetDC( 0 );
-    LOGFONT lf;
-    memset(&lf, 0, sizeof(LOGFONT));
-    faceName.toWCharArray(lf.lfFaceName);
-    lf.lfFaceName[faceName.size()] = 0;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    HFONT hfont = CreateFontIndirect(&lf);
-
-    if (!hfont) {
-        ReleaseDC(0, hdc);
-        return QString();
-    }
-
-    HGDIOBJ oldobj = SelectObject( hdc, hfont );
-
-    const DWORD name_tag = MAKE_TAG( 'n', 'a', 'm', 'e' );
-
-    // get the name table
-    unsigned char *table = 0;
-
-    DWORD bytes = GetFontData( hdc, name_tag, 0, 0, 0 );
-    if ( bytes == GDI_ERROR ) {
-        // ### Unused variable
-        // int err = GetLastError();
-        goto error;
-    }
-
-    table = new unsigned char[bytes];
-    GetFontData(hdc, name_tag, 0, table, bytes);
-    if ( bytes == GDI_ERROR )
-        goto error;
-
-    {
-        const QFontNames names = qt_getCanonicalFontNames(table, bytes);
-        i18n_name = names.name;
-        if (includeStyle)
-            i18n_name += QLatin1Char(' ') + names.style;
-    }
-error:
-    delete [] table;
-    SelectObject( hdc, oldobj );
-    DeleteObject( hfont );
-    ReleaseDC( 0, hdc );
-
-    //qDebug("got i18n name of '%s' for font '%s'", i18n_name.latin1(), familyName.toLocal8Bit().data());
-    return i18n_name;
+    const DWORD tag = MAKE_TAG('n', 'a', 'm', 'e');
+    const DWORD bytes = GetFontData(dc, tag, 0, nullptr, 0);
+    if (!bytes || bytes > INT_MAX)
+        return {};
+    if (buffer.size() < int(bytes))
+        buffer.resize(int(bytes));
+    if (GetFontData(dc, tag, 0, buffer.data(), bytes) != bytes)
+        return {};
+    return qt_getCanonicalFontNames(reinterpret_cast<const uchar *>(buffer.constData()), bytes);
 }
 
-// Note this duplicates parts of qt_getEnglishName, we should try to unify the two functions.
+static LOGFONT familyLogFont(const QString &name)
+{
+    LOGFONT lf = {};
+    lf.lfCharSet = DEFAULT_CHARSET;
+    name.left(LF_FACESIZE - 1).toWCharArray(lf.lfFaceName);
+    return lf;
+}
+
 QFontNames qt_getCanonicalFontNames(const LOGFONT &lf)
 {
-    QFontNames fontNames;
-    HDC hdc = GetDC(0);
-    HFONT hfont = CreateFontIndirect(&lf);
+    HDC dc = GetDC(nullptr);
+    const auto release = qScopeGuard([dc] { if (dc) ReleaseDC(nullptr, dc); });
+    QByteArray buffer;
+    return readFontNames(dc, lf, buffer);
+}
 
-    if (!hfont) {
-        ReleaseDC(0, hdc);
-        return fontNames;
-    }
-
-    HGDIOBJ oldobj = SelectObject(hdc, hfont);
-
-    // get the name table
-    QByteArray table;
-    const DWORD name_tag = MAKE_TAG('n', 'a', 'm', 'e');
-    DWORD bytes = GetFontData(hdc, name_tag, 0, 0, 0);
-    if (bytes != GDI_ERROR) {
-        table.resize(bytes);
-
-        if (GetFontData(hdc, name_tag, 0, table.data(), bytes) != GDI_ERROR)
-            fontNames = qt_getCanonicalFontNames(reinterpret_cast<const uchar*>(table.constData()), bytes);
-    }
-
-    SelectObject(hdc, oldobj);
-    DeleteObject(hfont);
-    ReleaseDC(0, hdc);
-
-    return fontNames;
+QString qt_getEnglishName(const QString &familyName, bool includeStyle)
+{
+    const auto names = qt_getCanonicalFontNames(familyLogFont(familyName));
+    if (includeStyle && !names.name.isEmpty())
+        return names.name + QLatin1Char(' ') + names.style;
+    return names.name;
 }
 
 static QChar *createFontFile(const QString &faceName)
@@ -1050,7 +1068,267 @@ static QChar *createFontFile(const QString &faceName)
     return faceNamePtr;
 }
 
+// Workers may only read native font data and use private storage. Never wait for the
+// application pool or mutate Qt's font database from a worker thread.
+template <typename Read>
+static void readFontFamilies(int count, const Read &read)
+{
+    QAtomicInt next(0);
+    const auto resolve = [&] {
+        HDC dc = GetDC(nullptr);
+        const auto release = qScopeGuard([dc] { if (dc) ReleaseDC(nullptr, dc); });
+        QByteArray buffer;
+        for (;;) {
+            const int i = next.fetchAndAddRelaxed(1);
+            if (i >= count)
+                return;
+            read(i, dc, buffer);
+        }
+    };
+#if QT_CONFIG(thread)
+    if (count >= 32 && !QCoreApplication::closingDown()) {
+        QThreadPool pool;
+        const int workers = qMin(3, qMin(count / 24, pool.maxThreadCount() - 1));
+        for (int i = 0; i < workers; ++i)
+            pool.start(resolve);
+        resolve();
+        pool.waitForDone();
+    } else
+#endif
+        resolve();
+}
+
+QSharedPointer<QWindowsFontEngineData> sharedFontData();
+
 namespace {
+// Eight BMP characters per bit, one page per bit above the BMP. Include
+// entire segments (even unmapped holes), unioning every Unicode subtable.
+// A clear bit can reject a candidate. A set bit always needs the real engine.
+static int coverageBlock(uint c)
+{
+    return c < 0x10000 ? int(c >> 3) : 8192 + int((c - 0x10000) >> 8);
+}
+
+#ifdef QT_HAS_DWRITE_FAMILY_MODEL
+static QBitArray unicodeCoverage(const uchar *table, uint bytes)
+{
+    if (bytes < 4 || qt_getUShort(table))
+        return {};
+    const uint count = qt_getUShort(table + 2);
+    if (count > 64 || 4 + count * 8 > bytes || bytes > 4 * 1024 * 1024)
+        return {};
+    QBitArray blocks;
+    for (uint i = 0; i < count; ++i) {
+        const auto *record = table + 4 + i * 8;
+        const int platform = qt_getUShort(record);
+        const int encoding = qt_getUShort(record + 2);
+        if (platform == PlatformId_Apple && encoding == 0)
+            continue;
+        if (platform != PlatformId_Unicode
+                && !(platform == PlatformId_Microsoft && (encoding == 1 || encoding == 10)))
+            return {}; // Symbol and legacy encodings can remap code points.
+        const uint offset = qFromBigEndian<quint32>(record + 4);
+        if (offset < 4 + count * 8 || offset > bytes - 4)
+            return {};
+        const auto *map = table + offset;
+        const int format = qt_getUShort(map);
+        if (format == 14 && platform == PlatformId_Unicode && encoding == 5)
+            continue; // Variation selectors are not standalone characters.
+        if (bytes - offset < 16 || (format != 4 && format != 12))
+            return {};
+        const uint length = format == 4 ? qt_getUShort(map + 2) : qFromBigEndian<quint32>(map + 4);
+        const uint n = format == 4 ? qt_getUShort(map + 6) / 2 : qFromBigEndian<quint32>(map + 12);
+        if (length < 16 || length > bytes - offset || !n || n > (length - 16) / (format == 4 ? 8 : 12))
+            return {};
+        if (format == 4 && (qt_getUShort(map + 6) & 1))
+            return {};
+        if (blocks.isEmpty())
+            blocks.resize(coverageBlock(0x10ffff) + 1);
+        uint previous = 0;
+        for (uint j = 0; j < n; ++j) {
+            const uint first = format == 4 ? qt_getUShort(map + 16 + 2 * (n + j))
+                                           : qFromBigEndian<quint32>(map + 16 + 12 * j);
+            const uint last = format == 4 ? qt_getUShort(map + 14 + 2 * j)
+                                          : qFromBigEndian<quint32>(map + 20 + 12 * j);
+            if (first > last || last > 0x10ffff || (j && first <= previous))
+                return {};
+            blocks.fill(true, coverageBlock(first), coverageBlock(last) + 1);
+            previous = last;
+        }
+    }
+    return blocks;
+}
+#endif
+
+using FaceKey = QPair<QString, QString>;
+struct SystemFace
+{
+    QFontNames names;
+    QString localName;
+    QString localStyle;
+    QBitArray blocks;
+    DWORD unicodeRanges[4] = {};
+    bool hasSignature = false;
+    bool variable = false;
+
+    bool matches(const FONTSIGNATURE *signature) const
+    {
+        // OS/2 bits corroborate the face identity only. They are never
+        // accurate enough to exclude individual characters.
+        return signature && hasSignature && !names.name.isEmpty()
+                && !memcmp(unicodeRanges, signature->fsUsb, sizeof(unicodeRanges));
+    }
+};
+using SystemFaces = QHash<FaceKey, SystemFace>;
+
+#ifdef QT_HAS_DWRITE_FAMILY_MODEL
+static IDWriteFontSet1 *localFontSet(IDWriteFactory *base)
+{
+    IDWriteFactory6 *factory = nullptr;
+    if (FAILED(base->QueryInterface(__uuidof(IDWriteFactory6), reinterpret_cast<void **>(&factory))))
+        return nullptr;
+    const auto release = qScopeGuard([factory] { factory->Release(); });
+    IDWriteFontSet1 *set = nullptr;
+    return SUCCEEDED(factory->GetSystemFontSet(FALSE, &set)) ? set : nullptr;
+}
+
+// The local file loader may map the whole file. Only touch the directory
+// and required tables. Offsets in a collection are relative to the file.
+static SystemFace readSystemFace(const uchar *file, quint64 length, quint32 index)
+{
+    if (length < 12 || length > INT_MAX)
+        return {};
+    quint64 start = 0;
+    if (!memcmp(file, "ttcf", 4)) {
+        if (index >= qFromBigEndian<quint32>(file + 8) || 16 + quint64(index) * 4 > length)
+            return {};
+        start = qFromBigEndian<quint32>(file + 12 + index * 4);
+    } else if (index) {
+        return {};
+    }
+    if (start + 12 > length)
+        return {};
+    const auto *header = file + start;
+    if (qFromBigEndian<quint32>(header) != 0x00010000 && memcmp(header, "OTTO", 4))
+        return {};
+    const uint count = qFromBigEndian<quint16>(header + 4);
+    if (start + 12 + count * 16 > length)
+        return {};
+    SystemFace result;
+    for (uint i = 0; i < count; ++i) {
+        const auto *entry = header + 12 + 16 * i;
+        if (!memcmp(entry, "fvar", 4))
+            result.variable = true;
+        const quint64 offset = qFromBigEndian<quint32>(entry + 8);
+        const quint32 size = qFromBigEndian<quint32>(entry + 12);
+        if (offset + size > length)
+            return {};
+        if (!memcmp(entry, "OS/2", 4) && size >= 58) {
+            for (int j = 0; j < 4; ++j)
+                result.unicodeRanges[j] = qFromBigEndian<quint32>(file + offset + 42 + 4 * j);
+            result.hasSignature = true;
+        }
+        if (!memcmp(entry, "cmap", 4))
+            result.blocks = unicodeCoverage(file + offset, size);
+        if (!memcmp(entry, "name", 4))
+            result.names = qt_getCanonicalFontNames(file + offset, size, &result.localName, &result.localStyle);
+    }
+    return result;
+}
+
+// A named variable instance shares its underlying name and cmap tables,
+// but GDI enumerates it under a separate Win32 family and style.
+static QString instanceProperty(IDWriteFontSet1 *set, UINT32 index, DWRITE_FONT_PROPERTY_ID property)
+{
+    IDWriteLocalizedStrings *strings = nullptr;
+    BOOL exists = FALSE;
+    if (FAILED(set->GetPropertyValues(index, property, &exists, &strings)) || !strings)
+        return {};
+    const auto release = qScopeGuard([strings] { strings->Release(); });
+    UINT32 english = 0;
+    WCHAR value[LF_FACESIZE];
+    if (!exists || FAILED(strings->FindLocaleName(L"en-us", &english, &exists)) || !exists
+            || FAILED(strings->GetString(english, value, LF_FACESIZE)))
+        return {};
+    return QString::fromWCharArray(value);
+}
+
+static SystemFace readSystemFace(IDWriteFontSet1 *set, UINT32 index)
+{
+    IDWriteFontFaceReference *ref = nullptr;
+    IDWriteFontFile *file = nullptr;
+    IDWriteFontFileLoader *loader = nullptr;
+    IDWriteFontFileStream *stream = nullptr;
+    const auto cleanup = qScopeGuard([&] {
+        if (stream)
+            stream->Release();
+        if (loader)
+            loader->Release();
+        if (file)
+            file->Release();
+        if (ref)
+            ref->Release();
+    });
+    UINT32 size;
+    UINT64 length;
+    const void *key = nullptr;
+    const void *data = nullptr;
+    void *context = nullptr;
+    if (set->GetFontLocality(index) != DWRITE_LOCALITY_LOCAL
+            || FAILED(set->GetFontFaceReference(index, &ref))
+            || FAILED(ref->GetFontFile(&file)) || FAILED(file->GetLoader(&loader))
+            || FAILED(file->GetReferenceKey(&key, &size))
+            || FAILED(loader->CreateStreamFromKey(key, size, &stream))
+            || FAILED(stream->GetFileSize(&length)) || !length || length > INT_MAX
+            || FAILED(stream->ReadFileFragment(&data, 0, length, &context)))
+        return {};
+    const auto release = qScopeGuard([&] { stream->ReleaseFileFragment(context); });
+    auto face = readSystemFace(static_cast<const uchar *>(data), length, ref->GetFontFaceIndex());
+    if (face.variable) {
+        face.localName = instanceProperty(set, index, DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME);
+        face.localStyle = instanceProperty(set, index, DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME);
+    }
+    return face;
+}
+
+static SystemFaces readSystemFaces(IDWriteFontSet1 *set)
+{
+    const auto release = qScopeGuard([set] { set->Release(); });
+    // Bound temporary storage on unusually large system collections.
+    if (set->GetFontCount() > 65536)
+        return {};
+    QVector<SystemFace> faces(int(set->GetFontCount()));
+    auto *entries = faces.data();
+    readFontFamilies(faces.size(), [=](int i, HDC, QByteArray &) {
+        entries[i] = readSystemFace(set, i);
+    });
+    SystemFaces result;
+    for (const auto &face : qAsConst(faces)) {
+        const FaceKey english(face.names.name, face.names.style);
+        const FaceKey local(face.localName, face.localStyle);
+        const auto insert = [&](const FaceKey &key) {
+            if (!key.first.isEmpty() && !key.second.isEmpty())
+                result.insert(key, result.contains(key) ? SystemFace{} : face);
+        };
+        if (!face.variable)
+            insert(english);
+        if (face.variable || local != english)
+            insert(local);
+    }
+    return result;
+}
+#endif
+
+    struct EnumeratedFace {
+        QString family;
+        QString style;
+        LOGFONT font;
+        TEXTMETRIC metrics;
+        FONTSIGNATURE signature;
+        DWORD type;
+        QFontNames names;
+    };
+
     struct StoreFontPayload {
         StoreFontPayload(const QString &family,
                          QWindowsFontDatabase *fontDatabase)
@@ -1061,6 +1339,10 @@ namespace {
         QString populatedFontFamily;
         QSet<QPair<QString,QString> > foundFontAndStyles;
         QWindowsFontDatabase *windowsFontDatabase;
+        QVector<EnumeratedFace> *faces = nullptr;
+        const SystemFaces *systemFaces = nullptr;
+        HDC nameDC = nullptr;
+        QByteArray *buffer = nullptr;
     };
 }
 
@@ -1070,7 +1352,8 @@ static bool addFontToDatabase(QString familyName,
                               const TEXTMETRIC *textmetric,
                               const FONTSIGNATURE *signature,
                               int type,
-                              StoreFontPayload *sfp)
+                              StoreFontPayload *sfp,
+                              const QFontNames *preloaded = nullptr)
 {
     // the "@family" fonts are just the same as "family". Ignore them.
     if (familyName.isEmpty() || familyName.at(0) == QLatin1Char('@') || familyName.startsWith(QLatin1String("WST_")))
@@ -1114,7 +1397,7 @@ static bool addFontToDatabase(QString familyName,
     QString subFamilyName;
     QString subFamilyStyle;
     // Look-up names registered in the font
-    QFontNames canonicalNames = qt_getCanonicalFontNames(logFont);
+    const QFontNames canonicalNames = preloaded ? *preloaded : qt_getCanonicalFontNames(logFont);
     if (qt_localizedName(familyName) && !canonicalNames.name.isEmpty())
         englishName = canonicalNames.name;
     if (!canonicalNames.preferredName.isEmpty()) {
@@ -1207,47 +1490,193 @@ static int QT_WIN_CALLBACK storeFont(const LOGFONT *logFont, const TEXTMETRIC *t
             return 1;
         sfp->foundFontAndStyles.insert(fontAndStyle);
     }
-    addFontToDatabase(familyName, styleName, *logFont, textmetric, signature, type, sfp);
+    if (sfp->faces) {
+        const auto it = sfp->systemFaces->constFind({familyName, styleName});
+        const bool known = it != sfp->systemFaces->cend() && it->matches(signature);
+        // Raster fonts have no sfnt name table.
+        QFontNames names;
+        if (known)
+            names = it->names;
+        else if (type != RASTER_FONTTYPE)
+            names = readFontNames(sfp->nameDC, *logFont, *sfp->buffer);
+        sfp->faces->append({familyName, styleName, *logFont, *textmetric,
+                            signature ? *signature : FONTSIGNATURE{}, type,
+                            names});
+    } else {
+        addFontToDatabase(familyName, styleName, *logFont, textmetric, signature, type, sfp);
+    }
 
     // keep on enumerating
     return 1;
 }
 
+static void enumerateFamily(StoreFontPayload &sfp)
+{
+    const auto &familyName = sfp.populatedFontFamily;
+    if (familyName.size() >= LF_FACESIZE)
+        return;
+    HDC dummy = GetDC(nullptr);
+    if (!dummy)
+        return;
+    LOGFONT lf = familyLogFont(familyName);
+    EnumFontFamiliesEx(dummy, &lf, storeFont, reinterpret_cast<LPARAM>(&sfp), 0);
+    ReleaseDC(nullptr, dummy);
+}
+
+#ifdef QT_HAS_DWRITE_FAMILY_MODEL
+static QHash<QString, QBitArray> familyCoverage(const QVector<QVector<EnumeratedFace>> &faces,
+                                               const SystemFaces &systemFaces)
+{
+    // Reject a family only if every enumerated style is accounted for.
+    // Include hidden subfamilies, and leave substitutes to GDI.
+    QSet<QString> unknown;
+    QHash<QString, QBitArray> coverage;
+    for (const auto &group : faces) {
+        for (const auto &face : group) {
+            const auto it = systemFaces.constFind({face.family, face.style});
+            const bool reliable = (face.type & TRUETYPE_FONTTYPE) && it != systemFaces.cend()
+                    && it->matches(&face.signature) && !it->blocks.isEmpty();
+            const auto include = [&](const QString &family) {
+                if (reliable)
+                    coverage[family] |= it->blocks;
+                else
+                    unknown.insert(family);
+            };
+            include(face.family);
+            if (!face.names.preferredName.isEmpty() && face.names.preferredName != face.family)
+                include(face.names.preferredName);
+        }
+    }
+    for (auto it = coverage.begin(); it != coverage.end();) {
+        if (unknown.contains(it.key()) || it.key().size() >= LF_FACESIZE
+                || QWindowsFontEngineDirectWrite::fontNameSubstitute(it.key()) != it.key())
+            it = coverage.erase(it);
+        else
+            ++it;
+    }
+    return coverage;
+}
+#endif
+
+struct QWindowsFontDatabase::FamilyCache
+{
+    QHash<QString, QVector<EnumeratedFace>> families;
+};
+
+// Publish a read-only snapshot to multi engines from this database generation.
+// Font changes disable it even if an old engine outlives the database cache.
+struct QWindowsFontDatabase::Coverage
+{
+    QAtomicInt ready = 0;
+    QHash<QString, QBitArray> families;
+};
+
+class QWindowsFontDatabase::MultiEngine final : public QFontEngineMulti
+{
+public:
+    MultiEngine(QFontEngine *engine, int script, const QSharedPointer<Coverage> &coverage)
+        : QFontEngineMulti(engine, script), m_coverage(coverage) {}
+
+    bool shouldLoadFontEngineForCharacter(int at, uint code) const override
+    {
+        if (code < 0x100 || code > 0x10ffff || !m_coverage->ready.loadAcquire()
+                || (fontDef.styleStrategy & (QFont::PreferBitmap | QFont::PreferDevice)))
+            return true;
+        const auto &families = m_coverage->families;
+        const auto it = families.constFind(fallbackFamilyAt(at - 1));
+        return it == families.cend() || it->testBit(coverageBlock(code));
+    }
+
+private:
+    const QSharedPointer<Coverage> m_coverage;
+};
+
+QFontEngineMulti *QWindowsFontDatabase::fontEngineMulti(QFontEngine *engine, QChar::Script script)
+{
+    return new MultiEngine(engine, script, m_coverage);
+}
+
+void QWindowsFontDatabase::resetFamilyCache()
+{
+    m_familyCache.reset();
+    m_coverage->ready.storeRelease(0);
+    m_coverage = QSharedPointer<Coverage>::create();
+}
+
+// Both the generic fallback list and alias discovery enumerate every
+// family. Read immutable metadata once, but register on demand in the same
+// order as before, including recursive typographic family registration.
+void QWindowsFontDatabase::prepareFamilies(const QStringList &families) const
+{
+    if (m_familyCache)
+        return;
+    SystemFaces systemFaces;
+#ifdef QT_HAS_DWRITE_FAMILY_MODEL
+    if (m_applicationFonts.isEmpty() && m_uniqueFontData.isEmpty() && m_eudcFonts.isEmpty()
+            && !(fontOptions() & DontUseDirectWriteFonts)) {
+        const auto data = sharedFontData();
+        if (initDirectWrite(data.data())) {
+            if (auto *set = localFontSet(data->directWriteFactory))
+                systemFaces = readSystemFaces(set);
+        }
+    }
+#endif
+    QVector<QVector<EnumeratedFace>> faces(families.size());
+    auto *entries = faces.data();
+    readFontFamilies(families.size(), [&](int i, HDC dc, QByteArray &buffer) {
+        StoreFontPayload sfp(families.at(i), nullptr);
+        sfp.faces = entries + i;
+        sfp.systemFaces = &systemFaces;
+        sfp.nameDC = dc;
+        sfp.buffer = &buffer;
+        enumerateFamily(sfp);
+    });
+#ifdef QT_HAS_DWRITE_FAMILY_MODEL
+    if (!systemFaces.isEmpty()) {
+        m_coverage->families = familyCoverage(faces, systemFaces);
+        m_coverage->ready.storeRelease(1);
+    }
+#endif
+    m_familyCache.reset(new FamilyCache);
+    for (int i = 0; i < families.size(); ++i) {
+        if (!entries[i].isEmpty())
+            m_familyCache->families.insert(families.at(i), entries[i]);
+    }
+}
+
 bool QWindowsFontDatabase::populateFamilyAliases(const QString &missingFamily)
 {
     Q_UNUSED(missingFamily);
-
     if (m_hasPopulatedAliases)
         return false;
-
-    QStringList families = QFontDatabase().families();
-    for (const QString &family : families)
-        populateFamily(family);
     m_hasPopulatedAliases = true;
-
+    const QStringList families = QFontDatabase().families();
+    prepareFamilies(families);
+    for (const auto &family : families)
+        populateFamily(family);
+    m_familyCache.reset();
     return true;
 }
 
 void QWindowsFontDatabase::populateFamily(const QString &familyName)
 {
     qCDebug(lcQpaFonts) << familyName;
-    if (familyName.size() >= LF_FACESIZE) { // Field length of LOGFONT::lfFaceName
-        qCDebug(lcQpaFonts) << "Unable to enumerate family '" << familyName << '\'';
-        return;
-    }
-    HDC dummy = GetDC(0);
-    LOGFONT lf;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    familyName.toWCharArray(lf.lfFaceName);
-    lf.lfFaceName[familyName.size()] = 0;
-    lf.lfPitchAndFamily = 0;
     StoreFontPayload sfp(familyName, this);
-    EnumFontFamiliesEx(dummy, &lf, storeFont, reinterpret_cast<intptr_t>(&sfp), 0);
-    ReleaseDC(0, dummy);
+    if (m_familyCache) {
+        const auto it = m_familyCache->families.constFind(familyName);
+        if (it != m_familyCache->families.cend()) {
+            for (const auto &face : it.value()) {
+                addFontToDatabase(face.family, face.style, face.font, &face.metrics, &face.signature,
+                                  face.type, &sfp, &face.names);
+            }
+            return;
+        }
+    }
+    enumerateFamily(sfp);
 }
 
 static int QT_WIN_CALLBACK populateFontFamilies(const LOGFONT *logFont, const TEXTMETRIC *textmetric,
-                                                DWORD, LPARAM)
+                                                DWORD, LPARAM data)
 {
     // the "@family" fonts are just the same as "family". Ignore them.
     const ENUMLOGFONTEX *f = reinterpret_cast<const ENUMLOGFONTEX *>(logFont);
@@ -1255,13 +1684,10 @@ static int QT_WIN_CALLBACK populateFontFamilies(const LOGFONT *logFont, const TE
     if (faceNameW[0] && faceNameW[0] != L'@' && wcsncmp(faceNameW, L"WST_", 4)) {
         const QString faceName = QString::fromWCharArray(faceNameW);
         QPlatformFontDatabase::registerFontFamily(faceName);
-        // Register current font's english name as alias
+        // Keep localized families for on-demand English alias lookup.
         const bool ttf = (textmetric->tmPitchAndFamily & TMPF_TRUETYPE);
-        if (ttf && qt_localizedName(faceName)) {
-            const QString englishName = qt_getEnglishName(faceName);
-            if (!englishName.isEmpty())
-                QPlatformFontDatabase::registerAliasToFontFamily(faceName, englishName);
-        }
+        if (ttf && qt_localizedName(faceName))
+            reinterpret_cast<QStringList *>(data)->append(faceName);
     }
     return 1; // continue
 }
@@ -1281,19 +1707,107 @@ void QWindowsFontDatabase::addDefaultEUDCFont()
     }
 }
 
+static int QT_WIN_CALLBACK findLocalizedFamily(const LOGFONT *font, const TEXTMETRIC *,
+                                                DWORD, LPARAM data)
+{
+    *reinterpret_cast<QString *>(data) = QString::fromWCharArray(font->lfFaceName);
+    return 0;
+}
+
+QString QWindowsFontDatabase::resolveFontFamilyAlias(const QString &family) const
+{
+    const auto resolved = QPlatformFontDatabase::resolveFontFamilyAlias(family);
+    if (m_pendingAliases.isEmpty() || family.isEmpty() || family != resolved)
+        return resolved;
+
+    // GDI accepts most English family names in a localized installation.
+    // Validate its result against the same name table as full enumeration:
+    // a mapped substitute is not necessarily an alias.
+    if (family.size() < LF_FACESIZE) {
+        QString local;
+        LOGFONT lf = familyLogFont(family);
+        if (HDC dc = GetDC(nullptr)) {
+            const auto release = qScopeGuard([dc] { ReleaseDC(nullptr, dc); });
+            EnumFontFamiliesEx(dc, &lf, findLocalizedFamily, reinterpret_cast<LPARAM>(&local), 0);
+            if (local.compare(family, Qt::CaseInsensitive) == 0)
+                return resolved;
+            const int index = m_pendingAliases.indexOf(local);
+            if (index >= 0) {
+                QByteArray buffer;
+                const auto alias = readFontNames(dc, familyLogFont(local), buffer).name;
+                if (!alias.isEmpty() && alias.compare(family, Qt::CaseInsensitive) == 0) {
+                    QPlatformFontDatabase::registerAliasToFontFamily(local, alias);
+                    m_pendingAliases.removeAt(index);
+                    return QPlatformFontDatabase::resolveFontFamilyAlias(family);
+                }
+            }
+        }
+    }
+
+    // Avoid opening every localized font when both GDI and the system
+    // font set agree that there is no such family. Keep the aliases
+    // pending for later requests, including private application fonts.
+    if (isMissingFamily(family))
+        return resolved;
+
+    // Long names and aliases unknown to GDI still need the original scan.
+    // Do it at most once per database generation.
+    QStringList names;
+    names.swap(m_pendingAliases);
+    QVector<QString> aliases(names.size());
+    auto *entries = aliases.data();
+    readFontFamilies(names.size(), [&names, entries](int i, HDC dc, QByteArray &buffer) {
+        entries[i] = readFontNames(dc, familyLogFont(names.at(i)), buffer).name;
+    });
+    for (int i = 0; i < names.size(); ++i) {
+        if (!entries[i].isEmpty())
+            QPlatformFontDatabase::registerAliasToFontFamily(names.at(i), entries[i]);
+    }
+
+    return QPlatformFontDatabase::resolveFontFamilyAlias(family);
+}
+
+#ifndef QT_NO_DIRECTWRITE
+// Only database-backed fonts are eligible. Private/raw fonts and printer
+// engines do not necessarily have the same lifetime or mapping.
+struct QWindowsFontDatabase::FaceCache
+{
+    struct Face {
+        IDWriteFontFace *face;
+        QString family;
+        ~Face() { face->Release(); }
+    };
+    QCache<QByteArray, Face> entries{128};
+};
+#endif
+
+void QWindowsFontDatabase::invalidate()
+{
+#ifndef QT_NO_DIRECTWRITE
+    m_faces.reset();
+#endif
+    resetFamilyCache();
+    QPlatformFontDatabase::invalidate();
+}
+
 void QWindowsFontDatabase::populateFontDatabase()
 {
+#ifndef QT_NO_DIRECTWRITE
+    m_faces.reset();
+#endif
+    resetFamilyCache();
     removeApplicationFonts();
     HDC dummy = GetDC(0);
-    LOGFONT lf;
+    LOGFONT lf = {};
     lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfFaceName[0] = 0;
-    lf.lfPitchAndFamily = 0;
-    EnumFontFamiliesEx(dummy, &lf, populateFontFamilies, 0, 0);
+    m_pendingAliases.clear();
+    m_hasPopulatedAliases = false;
+    EnumFontFamiliesEx(dummy, &lf, populateFontFamilies, reinterpret_cast<LPARAM>(&m_pendingAliases), 0);
     ReleaseDC(0, dummy);
+
     // Work around EnumFontFamiliesEx() not listing the system font.
     QString systemDefaultFamily = QWindowsFontDatabase::systemDefaultFont().family();
-    if (QPlatformFontDatabase::resolveFontFamilyAlias(systemDefaultFamily) == systemDefaultFamily)
+    if (resolveFontFamilyAlias(systemDefaultFamily) == systemDefaultFamily)
         QPlatformFontDatabase::registerFontFamily(systemDefaultFamily);
     addDefaultEUDCFont();
 }
@@ -1313,6 +1827,7 @@ QSharedPointer<QWindowsFontEngineData> sharedFontData()
 }
 
 QWindowsFontDatabase::QWindowsFontDatabase()
+    : m_coverage(QSharedPointer<Coverage>::create())
 {
     // Properties accessed by QWin32PrintEngine (Qt Print Support)
     static const int hfontMetaTypeId = qRegisterMetaType<HFONT>();
@@ -1337,7 +1852,7 @@ QFontEngine * QWindowsFontDatabase::fontEngine(const QFontDef &fontDef, void *ha
     const QString faceName(static_cast<const QChar*>(handle));
     QFontEngine *fe = QWindowsFontDatabase::createEngine(fontDef, faceName,
                                                          defaultVerticalDPI(),
-                                                         sharedFontData());
+                                                         sharedFontData(), this);
     qCDebug(lcQpaFonts) << __FUNCTION__ << "FONTDEF" << (fe ? fe->fontDef : fontDef) << fe << handle;
     return fe;
 }
@@ -1485,6 +2000,23 @@ QT_WARNING_POP
         fontEngine->fontDef.family = font.familyName();
         fontEngine->fontDef.hintingPreference = hintingPreference;
 
+        // Raw fonts created from bytes bypass the system face setup.
+        // Share the mask path, keeping their explicit hint and metrics.
+        static const bool adaptive = useIsolatedDirectWriteFactory()
+                && qgetenv("PIXPIN_QT_FONT_REGULAR") != "lcd";
+        if (adaptive && hintingPreference == QFont::PreferVerticalHinting && !directWriteFontFace->IsSymbolFont()) {
+            bool color = false;
+#if defined(QT_USE_DIRECTWRITE2)
+            IDWriteFontFace2 *face2 = nullptr;
+            if (SUCCEEDED(directWriteFontFace->QueryInterface(__uuidof(IDWriteFontFace2),
+                                                             reinterpret_cast<void **>(&face2)))) {
+                color = face2->IsColorFont();
+                face2->Release();
+            }
+#endif
+            if (!color)
+                static_cast<QWindowsFontEngineDirectWrite *>(fontEngine)->enableAdaptiveSmoothing(true);
+        }
         directWriteFontFace->Release();
     }
 #endif
@@ -1613,6 +2145,7 @@ static void getFamiliesAndSignatures(const QByteArray &fontData,
 
 QStringList QWindowsFontDatabase::addApplicationFont(const QByteArray &fontData, const QString &fileName)
 {
+    resetFamilyCache();
     WinApplicationFont font;
     font.fileName = fileName;
     QVector<FONTSIGNATURE> signatures;
@@ -1900,7 +2433,7 @@ LOGFONT QWindowsFontDatabase::fontDefToLOGFONT(const QFontDef &request, const QS
     return lf;
 }
 
-QStringList QWindowsFontDatabase::extraTryFontsForFamily(const QString &family)
+QStringList QWindowsFontDatabase::extraTryFontsForFamily(const QString &family, bool installedOnly)
 {
     QStringList result;
     QFontDatabase db;
@@ -1926,12 +2459,12 @@ QStringList QWindowsFontDatabase::extraTryFontsForFamily(const QString &family)
             }
         }
         QFontDatabase db;
-        const QStringList families = db.families();
+        const QStringList families = installedOnly ? db.families() : QStringList();
         const char **tf = tryFonts;
         while (tf && *tf) {
             // QTBUG-31689, family might be an English alias for a localized font name.
             const QString family = QString::fromLatin1(*tf);
-            if (families.contains(family) || db.hasFamily(family))
+            if (!installedOnly || families.contains(family) || db.hasFamily(family))
                 result << family;
             ++tf;
         }
@@ -1965,7 +2498,70 @@ QString QWindowsFontDatabase::familyForStyleHint(QFont::StyleHint styleHint)
     return QStringLiteral("MS Shell Dlg 2");
 }
 
-QStringList QWindowsFontDatabase::fallbacksForFamily(const QString &family, QFont::Style style, QFont::StyleHint styleHint, QChar::Script script) const
+// Only skip alias discovery for a genuine miss. GDI can hide a typographic
+// family behind a style, so check all three DirectWrite family properties first.
+bool QWindowsFontDatabase::isMissingFamily(const QString &name) const
+{
+#ifdef QT_HAS_DWRITE_FAMILY_MODEL
+    if (m_hasPopulatedAliases || !m_applicationFonts.isEmpty()
+            || !m_uniqueFontData.isEmpty() || name.contains(QChar::Null)
+            || (fontOptions() & DontUseDirectWriteFonts))
+        return false;
+
+    const auto data = sharedFontData();
+    if (!initDirectWrite(data.data()))
+        return false;
+    IDWriteFontSet1 *set = localFontSet(data->directWriteFactory);
+    if (!set)
+        return false;
+    const auto releaseSet = qScopeGuard([set] { set->Release(); });
+    for (auto property : {DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
+                          DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME,
+                          DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME}) {
+        const DWRITE_FONT_PROPERTY filter = {
+            property, reinterpret_cast<const WCHAR *>(name.utf16()), nullptr
+        };
+        IDWriteFontSet *matches = nullptr;
+        if (FAILED(static_cast<IDWriteFontSet *>(set)->GetMatchingFonts(&filter, 1, &matches)))
+            return false;
+        const auto release = qScopeGuard([matches] { matches->Release(); });
+        if (matches->GetFontCount())
+            return false;
+    }
+
+    return true;
+#else
+    Q_UNUSED(name);
+    return false;
+#endif
+}
+
+QStringList QWindowsFontDatabase::missingFamilyFallbacks(QPlatformFontDatabase *platform,
+                                                       const QString &name, QFont::StyleHint hint)
+{
+    auto *db = static_cast<QWindowsFontDatabase *>(platform);
+    if (!db->isMissingFamily(name))
+        return {};
+    QStringList result;
+    result.append(familyForStyleHint(hint));
+    result.append(db->m_eudcFonts);
+    result.append(extraTryFontsForFamily(name, false));
+    return result;
+}
+
+QStringList QWindowsFontDatabase::preferredFallbacks(QPlatformFontDatabase *platform,
+                                                       const QString &family, QFont::StyleHint hint,
+                                                       QChar::Script script)
+{
+    const auto *db = static_cast<QWindowsFontDatabase *>(platform);
+    if (db->m_hasPopulatedAliases || db->m_familyCache || !db->m_applicationFonts.isEmpty()
+            || !db->m_uniqueFontData.isEmpty() || !db->m_eudcFonts.isEmpty())
+        return {};
+    return db->preferredFamilies(family, hint, script);
+}
+
+QStringList QWindowsFontDatabase::preferredFamilies(const QString &family, QFont::StyleHint styleHint,
+                                                     QChar::Script script) const
 {
     QStringList result;
     result.append(QWindowsFontDatabase::familyForStyleHint(styleHint));
@@ -1981,6 +2577,17 @@ QStringList QWindowsFontDatabase::fallbacksForFamily(const QString &family, QFon
             result.append(QStringLiteral("Tahoma"));
     }
     result.append(QWindowsFontDatabase::extraTryFontsForFamily(family));
+    return result;
+}
+
+QStringList QWindowsFontDatabase::fallbacksForFamily(const QString &family, QFont::Style style, QFont::StyleHint styleHint, QChar::Script script) const
+{
+    QStringList result = preferredFamilies(family, styleHint, script);
+    if (!m_hasPopulatedAliases && !m_familyCache) {
+        const auto families = QFontDatabase().families();
+        if (!m_hasPopulatedAliases)
+            prepareFamilies(families);
+    }
     result.append(QPlatformFontDatabase::fallbacksForFamily(family, style, styleHint, script));
 
     qCDebug(lcQpaFonts) << __FUNCTION__ << family << style << styleHint
@@ -1991,8 +2598,12 @@ QStringList QWindowsFontDatabase::fallbacksForFamily(const QString &family, QFon
 
 QFontEngine *QWindowsFontDatabase::createEngine(const QFontDef &request, const QString &faceName,
                                                 int dpi,
-                                                const QSharedPointer<QWindowsFontEngineData> &data)
+                                                const QSharedPointer<QWindowsFontEngineData> &data,
+                                                QWindowsFontDatabase *database)
 {
+#ifdef QT_NO_DIRECTWRITE
+    Q_UNUSED(database);
+#endif
     QFontEngine *fe = 0;
 
     LOGFONT lf = fontDefToLOGFONT(request, faceName);
@@ -2026,11 +2637,17 @@ QFontEngine *QWindowsFontDatabase::createEngine(const QFontDef &request, const Q
             lf.lfFaceName[nameSubstituteLength] = 0;
         }
 
-        HFONT hfont = CreateFontIndirect(&lf);
-        if (!hfont) {
+        // fontDefToLOGFONT zeroes the entire record. Keep height, stretch,
+        // quality and substitution intact even for scalable outline fonts.
+        // Font database requests are serialized by Qt's database mutex.
+        const QByteArray key = QByteArray::fromRawData(reinterpret_cast<const char *>(&lf), sizeof(lf));
+        auto *cache = database ? database->m_faces.data() : nullptr;
+        const auto *cached = cache ? cache->entries.object(key) : nullptr;
+        HFONT hfont = cached ? nullptr : CreateFontIndirect(&lf);
+        if (!cached && !hfont) {
             qErrnoWarning("%s: CreateFontIndirect failed", __FUNCTION__);
         } else {
-            HGDIOBJ oldFont = SelectObject(data->hdc, hfont);
+            HGDIOBJ oldFont = cached ? nullptr : SelectObject(data->hdc, hfont);
 
             QFont::HintingPreference hintingPreference =
                 static_cast<QFont::HintingPreference>(request.hintingPreference);
@@ -2052,7 +2669,13 @@ QFontEngine *QWindowsFontDatabase::createEngine(const QFontDef &request, const Q
             bool useDw = useDirectWrite(hintingPreference, fam);
 
             IDWriteFontFace *directWriteFontFace = NULL;
-            HRESULT hr = data->directWriteGdiInterop->CreateFontFaceFromHdc(data->hdc, &directWriteFontFace);
+            HRESULT hr = S_OK;
+            if (cached) {
+                directWriteFontFace = cached->face;
+                directWriteFontFace->AddRef();
+            } else {
+                hr = data->directWriteGdiInterop->CreateFontFaceFromHdc(data->hdc, &directWriteFontFace);
+            }
             if (SUCCEEDED(hr)) {
                 bool isColorFont = false;
 #if defined(QT_USE_DIRECTWRITE2)
@@ -2072,11 +2695,22 @@ QFontEngine *QWindowsFontDatabase::createEngine(const QFontDef &request, const Q
                     << "pt" << "hintingPreference=" << hintingPreference << "color=" << isColorFont
                     << dpi << "dpi" << "useDirectWrite=" << useDw;
                 if (useDw) {
-                    wchar_t n[64];
-                    GetTextFace(data->hdc, 64, n);
-
                     QFontDef fontDef = request;
-                    fontDef.family = QString::fromWCharArray(n);
+                    if (cached) {
+                        fontDef.family = cached->family;
+                    } else {
+                        wchar_t name[64] = {};
+                        if (GetTextFace(data->hdc, 64, name)) {
+                            fontDef.family = QString::fromWCharArray(name);
+                            if (database && oldFont && oldFont != HGDI_ERROR) {
+                                if (!database->m_faces)
+                                    database->m_faces.reset(new FaceCache);
+                                directWriteFontFace->AddRef();
+                                database->m_faces->entries.insert(QByteArray(key.constData(), key.size()),
+                                        new FaceCache::Face{directWriteFontFace, fontDef.family});
+                            }
+                        }
+                    }
 
                     if (adaptiveSmoothing && request.weight >= QFont::DemiBold
                             && !isColorFont && request.styleName.isEmpty()) {
@@ -2107,8 +2741,10 @@ QFontEngine *QWindowsFontDatabase::createEngine(const QFontDef &request, const Q
                     << errorString << ") for " << request << ' ' << lf << " dpi=" << dpi;
             }
 
-            SelectObject(data->hdc, oldFont);
-            DeleteObject(hfont);
+            if (hfont) {
+                SelectObject(data->hdc, oldFont);
+                DeleteObject(hfont);
+            }
         }
     }
 #endif // QT_NO_DIRECTWRITE

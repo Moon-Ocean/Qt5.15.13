@@ -497,6 +497,9 @@ public:
     QtFontFamily **families;
 
     QCache<FallbacksCacheKey, QStringList> fallbacksCache;
+#ifdef Q_OS_WIN
+    QString deferredFamily;
+#endif
 
 
     struct ApplicationFont {
@@ -517,6 +520,9 @@ void QFontDatabasePrivate::invalidate()
     QFontCache::instance()->clear();
 
     fallbacksCache.clear();
+#ifdef Q_OS_WIN
+    deferredFamily.clear();
+#endif
     free();
     QGuiApplicationPrivate::platformIntegration()->fontDatabase()->invalidate();
     emit static_cast<QGuiApplication *>(QCoreApplication::instance())->fontDatabaseChanged();
@@ -811,6 +817,19 @@ QString qt_resolveFontFamilyAlias(const QString &alias)
     return alias;
 }
 
+// Windows can resolve a localized alias on demand. Do this before
+// iterating over matches so scoring and the fallback order stay unchanged.
+// Called with the database lock held.
+static inline void ensureFamilyAlias(const QString &family)
+{
+#ifdef Q_OS_WIN
+    if (!family.isEmpty() && !privateDb()->family(family, QFontDatabasePrivate::RequestFamily))
+        QGuiApplicationPrivate::platformIntegration()->fontDatabase()->resolveFontFamilyAlias(family);
+#else
+    Q_UNUSED(family);
+#endif
+}
+
 bool qt_isFontFamilyPopulated(const QString &familyName)
 {
     QFontDatabasePrivate *d = privateDb();
@@ -868,7 +887,8 @@ QStringList QPlatformFontDatabase::fallbacksForFamily(const QString &family, QFo
 
 static void initializeDb();
 
-static QStringList fallbacksForFamily(const QString &family, QFont::Style style, QFont::StyleHint styleHint, QChar::Script script)
+static QStringList fallbacksForFamily(const QString &family, QFont::Style style, QFont::StyleHint styleHint,
+                                      QChar::Script script, bool *partial = nullptr)
 {
     QFontDatabasePrivate *db = privateDb();
     if (!db->count)
@@ -879,24 +899,38 @@ static QStringList fallbacksForFamily(const QString &family, QFont::Style style,
     if (const QStringList *fallbacks = db->fallbacksCache.object(cacheKey))
         return *fallbacks;
 
-    // make sure that the db has all fallback families
-    QStringList retList = QGuiApplicationPrivate::platformIntegration()->fontDatabase()->fallbacksForFamily(family,style,styleHint,script);
+    auto *platform = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
+    QStringList retList;
+#ifdef Q_OS_WIN
+    if (partial) {
+        using Preferred = QStringList (*)(QPlatformFontDatabase *, const QString &, QFont::StyleHint, QChar::Script);
+        auto preferred = reinterpret_cast<Preferred>(
+                QGuiApplication::platformFunction(QByteArrayLiteral("windowsPreferredFallbacksV1")));
+        if (preferred)
+            retList = preferred(platform, family, styleHint, script);
+        *partial = !retList.isEmpty();
+    }
+#endif
+    if (retList.isEmpty())
+        retList = platform->fallbacksForFamily(family, style, styleHint, script);
 
-    QStringList::iterator i;
-    for (i = retList.begin(); i != retList.end(); ++i) {
-        bool contains = false;
-        for (int j = 0; j < db->count; j++) {
-            if (db->families[j]->matchesFamilyName(*i)) {
-                contains = true;
-                break;
-            }
-        }
-        if (!contains) {
-            i = retList.erase(i);
-            --i;
-        }
+    for (auto it = retList.begin(); it != retList.end();) {
+        ensureFamilyAlias(*it);
+        const bool found = std::any_of(db->families, db->families + db->count,
+                                       [&](QtFontFamily *f) { return f->matchesFamilyName(*it); });
+        if (found)
+            ++it;
+        else
+            it = retList.erase(it);
     }
 
+    // Only a complete list may satisfy explicit fallback requests.
+    if (partial && *partial) {
+        if (!retList.isEmpty())
+            return retList;
+        *partial = false;
+        return fallbacksForFamily(family, style, styleHint, script);
+    }
     db->fallbacksCache.insert(cacheKey, new QStringList(retList));
 
     return retList;
@@ -907,6 +941,15 @@ QStringList qt_fallbacksForFamily(const QString &family, QFont::Style style, QFo
     QMutexLocker locker(fontDatabaseMutex());
     return fallbacksForFamily(family, style, styleHint, script);
 }
+
+#ifdef Q_OS_WIN
+QStringList qt_initialFallbacks(const QString &family, QFont::Style style, QFont::StyleHint hint,
+                                QChar::Script script, bool *partial)
+{
+    QMutexLocker locker(fontDatabaseMutex());
+    return fallbacksForFamily(family, style, hint, script, partial);
+}
+#endif
 
 static void registerFont(QFontDatabasePrivate::ApplicationFont *fnt);
 
@@ -1277,6 +1320,7 @@ static int match(int script,
     unsigned int score = ~0u;
 
     load(family_name, script);
+    ensureFamilyAlias(family_name);
 
     size_t writingSystem = std::find(scriptForWritingSystem, scriptForWritingSystem +
             QFontDatabase::WritingSystemsCount, script) - scriptForWritingSystem;
@@ -1591,6 +1635,15 @@ QStringList QFontDatabase::families(WritingSystem writingSystem) const
 
     QT_PREPEND_NAMESPACE(load)();
 
+#ifdef Q_OS_WIN
+    // An explicit family listing also exposes typographic names. Complete
+    // deferred registration once, before iterating the database.
+    if (!d->deferredFamily.isEmpty()) {
+        QString family;
+        family.swap(d->deferredFamily);
+        QGuiApplicationPrivate::platformIntegration()->fontDatabase()->populateFamilyAliases(family);
+    }
+#endif
     QStringList flist;
     for (int i = 0; i < d->count; i++) {
         QtFontFamily *f = d->families[i];
@@ -1746,6 +1799,7 @@ bool QFontDatabase::isSmoothlyScalable(const QString &family, const QString &sty
 
     QtFontFamily *f = d->family(familyName);
     if (!f) {
+        ensureFamilyAlias(familyName);
         for (int i = 0; i < d->count; i++) {
             if (d->families[i]->matchesFamilyName(familyName)) {
                 f = d->families[i];
@@ -2077,6 +2131,17 @@ bool QFontDatabase::hasFamily(const QString &family) const
     QString parsedFamily, foundry;
     parseFontName(family, foundry, parsedFamily);
     const QString familyAlias = resolveFontFamilyAlias(parsedFamily);
+#ifdef Q_OS_WIN
+    // A confirmed miss does not need to materialize an entire font list.
+    // A font database reset also clears the pending miss.
+    {
+        QMutexLocker locker(fontDatabaseMutex());
+        if (!d->deferredFamily.isEmpty()
+                && d->deferredFamily.compare(familyAlias, Qt::CaseInsensitive) == 0
+                && !d->family(familyAlias, QFontDatabasePrivate::RequestFamily))
+            return false;
+    }
+#endif
     return families().contains(familyAlias, Qt::CaseInsensitive);
 }
 
@@ -2725,6 +2790,42 @@ QFontEngine *QFontDatabase::findFont(const QFontDef &request,
     QList<int> blackListed;
     unsigned int score = UINT_MAX;
     int index = match(multi ? QChar::Script_Common : script, request, family_name, foundry_name, &desc, blackListed, &score);
+#ifdef Q_OS_WIN
+    if (index < 0 && multi && !family_name.isEmpty() && foundry_name.isEmpty()
+            && request.fallBackFamilies.isEmpty()
+            && (script == QChar::Script_Common || script == QChar::Script_Latin)) {
+        using Candidates = QStringList (*)(QPlatformFontDatabase *, const QString &, QFont::StyleHint);
+        auto candidates = reinterpret_cast<Candidates>(
+                QGuiApplication::platformFunction(QByteArrayLiteral("windowsMissingFamilyFallbacksV1")));
+        if (candidates) {
+            auto *platform = QGuiApplicationPrivate::platformIntegration()->fontDatabase();
+            QFont::StyleHint hint = QFont::StyleHint(request.styleHint);
+            if (hint == QFont::AnyStyle && request.fixedPitch)
+                hint = QFont::TypeWriter;
+            const auto families = candidates(platform, family_name, hint);
+            for (const QString &family : families) {
+                QFontDef def = request;
+                def.families.clear();
+                def.family = family;
+                QtFontDesc fallback;
+                if (match(QChar::Script_Common, def, family, QString(), &fallback, blackListed) < 0)
+                    continue;
+                engine = fontCache->findEngine(QFontCache::Key(def, script, 1));
+                if (!engine) {
+                    engine = loadEngine(script, def, fallback.family, fallback.foundry,
+                                        fallback.style, fallback.size);
+                    if (engine)
+                        initFontDef(fallback, def, &engine->fontDef, true);
+                }
+                if (engine) {
+                    privateDb()->deferredFamily = family_name;
+                    return engine;
+                }
+                break;
+            }
+        }
+    }
+#endif
     if (score > 0 && QGuiApplicationPrivate::platformIntegration()->fontDatabase()->populateFamilyAliases(family_name)) {
         // We populated familiy aliases (e.g. localized families), so try again
         index = match(multi ? QChar::Script_Common : script, request, family_name, foundry_name, &desc, blackListed);
@@ -2901,6 +3002,10 @@ void QFontDatabase::load(const QFontPrivate *d, int script)
 
 QString QFontDatabase::resolveFontFamilyAlias(const QString &family)
 {
+#ifdef Q_OS_WIN
+    QMutexLocker locker(fontDatabaseMutex());
+    QT_PREPEND_NAMESPACE(load)();
+#endif
     return QGuiApplicationPrivate::platformIntegration()->fontDatabase()->resolveFontFamilyAlias(family);
 }
 

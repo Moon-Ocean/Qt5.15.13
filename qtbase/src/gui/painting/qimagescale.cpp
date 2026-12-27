@@ -992,6 +992,44 @@ static void qt_qimageScaleAARGB_down_xy(QImageScaleInfo *isi, unsigned int *dest
     multithread_pixels_function(isi, dh, scaleSection);
 }
 
+// For integer reductions every destination pixel covers a complete
+// factor x factor block. Accumulate four independent 16-bit channels.
+// The largest sum is 25 * 255, so no carry can enter the next channel.
+template<int factor>
+static void scaleWholeBlocks(QImageScaleInfo *info, uint *dst, int width, int height, int stride)
+{
+    const auto rows = [=](int first, int last) {
+        for (int y = first; y < last; ++y) {
+            const uint *row = info->ypoints[y];
+            uint *out = dst + qsizetype(y) * width;
+            for (int x = 0; x < width; ++x) {
+                constexpr quint64 mask = 0x00ff00ff;
+                constexpr uint count = factor * factor;
+                quint64 sum = 0;
+                for (int j = 0; j < factor; ++j) {
+                    const uint *src = row + qsizetype(j) * stride + x * factor;
+                    for (int i = 0; i < factor; ++i) {
+                        const quint64 v = src[i];
+                        sum += (v & mask) | (((v >> 8) & mask) << 32);
+                    }
+                }
+                if (factor == 2 || factor == 4) {
+                    // Preserve truncation for exactly representable weights.
+                    sum /= count;
+                    out[x] = uint((sum & mask) | (((sum >> 32) & mask) << 8));
+                } else {
+                    const auto average = [=](quint64 v) {
+                        return (uint(quint16(v)) + count / 2) / count;
+                    };
+                    out[x] = average(sum) | (average(sum >> 16) << 16)
+                           | (average(sum >> 32) << 8) | (average(sum >> 48) << 24);
+                }
+            }
+        }
+    };
+    multithread_pixels_function(info, height, rows);
+}
+
 QImage qSmoothScaleImage(const QImage &src, int dw, int dh)
 {
     QImage buffer;
@@ -1010,6 +1048,22 @@ QImage qSmoothScaleImage(const QImage &src, int dw, int dh)
         qWarning("QImage: out of memory, returning null");
         qimageFreeScaleInfo(scaleinfo);
         return QImage();
+    }
+
+    const int factor = w / dw;
+    if (factor >= 2 && factor <= 5 && factor * dw == w && h / dh == factor && h % dh == 0
+        && (src.format() == QImage::Format_RGB32 || src.format() == QImage::Format_ARGB32_Premultiplied
+            || src.format() == QImage::Format_RGBA8888_Premultiplied || src.format() == QImage::Format_RGBX8888)) {
+        uint *out = reinterpret_cast<uint *>(buffer.bits());
+        const int stride = src.bytesPerLine() / 4;
+        switch (factor) {
+        case 2: scaleWholeBlocks<2>(scaleinfo, out, dw, dh, stride); break;
+        case 3: scaleWholeBlocks<3>(scaleinfo, out, dw, dh, stride); break;
+        case 4: scaleWholeBlocks<4>(scaleinfo, out, dw, dh, stride); break;
+        case 5: scaleWholeBlocks<5>(scaleinfo, out, dw, dh, stride); break;
+        }
+        qimageFreeScaleInfo(scaleinfo);
+        return buffer;
     }
 
 #if QT_CONFIG(raster_64bit)

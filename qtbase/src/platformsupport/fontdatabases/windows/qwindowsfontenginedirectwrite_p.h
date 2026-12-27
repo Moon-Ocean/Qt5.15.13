@@ -81,7 +81,7 @@ public:
     ~QWindowsFontEngineDirectWrite() override;
 
     void initFontInfo(const QFontDef &request, int dpi);
-    void enableAdaptiveSmoothing();
+    void enableAdaptiveSmoothing(bool masksOnly = false);
     void setRenderingHint(QFont::HintingPreference hint) { m_renderingHint = hint; }
 
     QFixed lineThickness() const override;
@@ -135,7 +135,8 @@ private:
         return m_renderingHint == QFont::PreferDefaultHinting
                 ? QFont::HintingPreference(fontDef.hintingPreference) : m_renderingHint;
     }
-    QImage imageForGlyph(glyph_t t, QFixed subPixelPosition, int margin, const QTransform &xform, const QColor &color = QColor());
+    QImage imageForGlyph(glyph_t t, QFixed subPixelPosition, int margin, const QTransform &xform,
+                         const QColor &color = QColor(), qreal phaseY = 0);
     void collectMetrics();
     QFont::HintingPreference deviceHint(qreal pixelSize) const;
     struct GlyphRun;
@@ -160,6 +161,7 @@ private:
     QString m_uniqueFamilyName;
     QFont::HintingPreference m_renderingHint = QFont::PreferDefaultHinting;
     bool m_adaptiveSmoothing = false;
+    bool m_masksOnly = false;
     QByteArray m_gasp;
     QByteArray m_bitmapSizes;
     bool m_hasBytecode = false;

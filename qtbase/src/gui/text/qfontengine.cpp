@@ -1785,13 +1785,42 @@ QFontEngineMulti::~QFontEngineMulti()
 
 QStringList qt_fallbacksForFamily(const QString &family, QFont::Style style, QFont::StyleHint styleHint, QChar::Script script);
 
+#ifdef Q_OS_WIN
+QStringList qt_initialFallbacks(const QString &, QFont::Style, QFont::StyleHint, QChar::Script, bool *);
+#endif
+
 void QFontEngineMulti::ensureFallbackFamiliesQueried()
 {
     QFont::StyleHint styleHint = QFont::StyleHint(fontDef.styleHint);
     if (styleHint == QFont::AnyStyle && fontDef.fixedPitch)
         styleHint = QFont::TypeWriter;
 
-    setFallbackFamiliesList(qt_fallbacksForFamily(fontDef.family, QFont::Style(fontDef.style), styleHint, QChar::Script(m_script)));
+    const auto style = QFont::Style(fontDef.style);
+    const auto script = QChar::Script(m_script);
+#ifdef Q_OS_WIN
+    if (m_fallbackFamilies.constFirst().isEmpty()) {
+        bool partial = false;
+        const auto families = qt_initialFallbacks(fontDef.family, style, styleHint, script, &partial);
+        if (partial) {
+            m_fallbackFamilies = families;
+            m_engines.resize(families.size() + 1);
+        } else {
+            setFallbackFamiliesList(families);
+        }
+        return;
+    }
+    auto families = qt_fallbacksForFamily(fontDef.family, style, styleHint, script);
+    // The database may have been refreshed since the first lookup.
+    // Never reassign a slot already referenced by a packed glyph.
+    if (families.mid(0, m_fallbackFamilies.size()) != m_fallbackFamilies) {
+        for (const auto &family : qAsConst(m_fallbackFamilies))
+            families.removeOne(family);
+        families = m_fallbackFamilies + families;
+    }
+    setFallbackFamiliesList(families);
+#else
+    setFallbackFamiliesList(qt_fallbacksForFamily(fontDef.family, style, styleHint, script));
+#endif
 }
 
 void QFontEngineMulti::setFallbackFamiliesList(const QStringList &fallbackFamilies)
@@ -1813,9 +1842,28 @@ void QFontEngineMulti::setFallbackFamiliesList(const QStringList &fallbackFamili
     m_fallbackFamiliesQueried = true;
 }
 
+namespace {
+// A multi-engine owns its ordered fallback faces for its entire lifetime.
+// Keep the engine index with each glyph, including confirmed misses. Use
+// the engine's existing cache lifetime without changing its private ABI.
+struct FallbackGlyphCache : QFontEngineGlyphCache
+{
+    FallbackGlyphCache() : QFontEngineGlyphCache(QFontEngine::Format_A8, QTransform()) {}
+    // Decisions based on skipped candidates are valid only until a new
+    // fallback is loaded. There are at most 255 addressable fallback faces.
+    uint revision = 1;
+    struct Entry { uint code = 0xffffffff; glyph_t glyph = 0; uint revision = 0; };
+    Entry slotsByCode[256];
+};
+
+static const char fallbackContext = 0;
+
+} // namespace
+
 void QFontEngineMulti::ensureEngineAt(int at)
 {
-    if (!m_fallbackFamiliesQueried && at > 0)
+    if (!m_fallbackFamiliesQueried && at > 0
+            && (at >= m_engines.size() || m_fallbackFamilies.constFirst().isEmpty()))
         ensureFallbackFamiliesQueried();
     Q_ASSERT(at < m_engines.size());
     if (!m_engines.at(at)) {
@@ -1825,6 +1873,9 @@ void QFontEngineMulti::ensureEngineAt(int at)
         Q_ASSERT(engine && engine->type() != QFontEngine::Multi);
         engine->ref.ref();
         m_engines[at] = engine;
+        if (auto *cache = static_cast<FallbackGlyphCache *>(glyphCache(
+                &fallbackContext, QFontEngine::Format_A8, QTransform())))
+            ++cache->revision;
     }
 }
 
@@ -1850,6 +1901,56 @@ QFontEngine *QFontEngineMulti::loadEngine(int at)
     return nullptr;
 }
 
+glyph_t QFontEngineMulti::fallbackGlyph(uint code)
+{
+    auto *cache = static_cast<FallbackGlyphCache *>(glyphCache(
+            &fallbackContext, QFontEngine::Format_A8, QTransform()));
+    if (!cache) {
+        cache = new FallbackGlyphCache;
+        setGlyphCache(&fallbackContext, cache);
+    }
+    auto &entry = cache->slotsByCode[(code * 2654435769u) >> 24];
+    if (entry.code == code && (!entry.revision || entry.revision == cache->revision))
+        return entry.glyph;
+
+    bool complete = true;
+    glyph_t glyph = 0;
+    if (!m_fallbackFamiliesQueried && m_fallbackFamilies.constFirst().isEmpty())
+        ensureFallbackFamiliesQueried();
+    int n = qMin(fallbackFamilyCount(), 255);
+    for (int x = 1; x <= 255; ++x) {
+        if (x > n) {
+            if (m_fallbackFamiliesQueried)
+                break;
+            // The preferred faces did not have this glyph. Keep their
+            // indices stable and continue with the rest of the family list.
+            ensureFallbackFamiliesQueried();
+            n = qMin(fallbackFamilyCount(), 255);
+            if (x > n)
+                break;
+        }
+        QFontEngine *face = engine(x);
+        if (!face) {
+            if (!shouldLoadFontEngineForCharacter(x, code)) {
+                // Some backends skip unloaded fonts based on approximate
+                // coverage. A later lookup may load such a font.
+                complete = false;
+                continue;
+            }
+            ensureEngineAt(x);
+            face = engine(x);
+        }
+        if (face->type() == QFontEngine::Box)
+            continue;
+        glyph = face->glyphIndex(code);
+        if (glyph) {
+            glyph |= uint(x) << 24;
+            break;
+        }
+    }
+    entry = {code, glyph, complete ? 0 : cache->revision};
+    return glyph;
+}
 glyph_t QFontEngineMulti::glyphIndex(uint ucs4) const
 {
     glyph_t glyph = engine(0)->glyphIndex(ucs4);
@@ -1858,27 +1959,7 @@ glyph_t QFontEngineMulti::glyphIndex(uint ucs4) const
             && ucs4 != QChar::LineFeed
             && ucs4 != QChar::CarriageReturn
             && ucs4 != QChar::ParagraphSeparator) {
-        if (!m_fallbackFamiliesQueried)
-            const_cast<QFontEngineMulti *>(this)->ensureFallbackFamiliesQueried();
-        for (int x = 1, n = qMin(m_engines.size(), 256); x < n; ++x) {
-            QFontEngine *engine = m_engines.at(x);
-            if (!engine) {
-                if (!shouldLoadFontEngineForCharacter(x, ucs4))
-                    continue;
-                const_cast<QFontEngineMulti *>(this)->ensureEngineAt(x);
-                engine = m_engines.at(x);
-            }
-            Q_ASSERT(engine != nullptr);
-            if (engine->type() == Box)
-                continue;
-
-            glyph = engine->glyphIndex(ucs4);
-            if (glyph != 0) {
-                // set the high byte to indicate which engine the glyph came from
-                glyph |= (x << 24);
-                break;
-            }
-        }
+        glyph = const_cast<QFontEngineMulti *>(this)->fallbackGlyph(ucs4);
     }
 
     return glyph;
@@ -1925,36 +2006,15 @@ bool QFontEngineMulti::stringToCMap(const QChar *str, int len,
                 && ucs4 != QChar::LineFeed
                 && ucs4 != QChar::CarriageReturn
                 && ucs4 != QChar::ParagraphSeparator) {
-            if (!m_fallbackFamiliesQueried)
-                const_cast<QFontEngineMulti *>(this)->ensureFallbackFamiliesQueried();
-            for (int x = 1, n = qMin(m_engines.size(), 256); x < n; ++x) {
-                QFontEngine *engine = m_engines.at(x);
-                if (!engine) {
-                    if (!shouldLoadFontEngineForCharacter(x, ucs4))
-                        continue;
-                    const_cast<QFontEngineMulti *>(this)->ensureEngineAt(x);
-                    engine = m_engines.at(x);
-                    if (!engine)
-                        continue;
+            const glyph_t glyph = const_cast<QFontEngineMulti *>(this)->fallbackGlyph(ucs4);
+            if (glyph) {
+                lastFallback = highByte(glyph);
+                if (!(flags & GlyphIndicesOnly)) {
+                    glyphs->glyphs[glyph_pos] = stripped(glyph);
+                    QGlyphLayout g = glyphs->mid(glyph_pos, 1);
+                    m_engines.at(lastFallback)->recalcAdvances(&g, flags);
                 }
-                Q_ASSERT(engine != nullptr);
-                if (engine->type() == Box)
-                    continue;
-
-                glyph_t glyph = engine->glyphIndex(ucs4);
-                if (glyph != 0) {
-                    glyphs->glyphs[glyph_pos] = glyph;
-                    if (!(flags & GlyphIndicesOnly)) {
-                        QGlyphLayout g = glyphs->mid(glyph_pos, 1);
-                        engine->recalcAdvances(&g, flags);
-                    }
-
-                    lastFallback = x;
-
-                    // set the high byte to indicate which engine the glyph came from
-                    glyphs->glyphs[glyph_pos] |= (x << 24);
-                    break;
-                }
+                glyphs->glyphs[glyph_pos] = glyph;
             }
         }
 

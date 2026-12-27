@@ -93,10 +93,49 @@ void QOutlineMapper::curveTo(const QPointF &cp1, const QPointF &cp2, const QPoin
         // approximate it with a line that closes the path.
         lineTo(ep);
     } else {
-        bezier.addToPolygon(m_elements, m_curve_threshold);
-        m_element_types.reserve(m_elements.size());
-        for (int i = m_elements.size() - m_element_types.size(); i; --i)
-            m_element_types << QPainterPath::LineToElement;
+        // Long arcs need tighter subdivision to keep narrow strokes smooth.
+        const qreal extent = qMax(qAbs(cp1.x() - ep.x()), qAbs(cp1.y() - ep.y()));
+        const bool longArc = extent > m_curve_threshold * 256;
+        const qreal threshold = longArc ? m_curve_threshold * 0.25 : m_curve_threshold;
+        if (longArc) {
+            // During a control-point edit the adjoining cubics change, but
+            // flattening the rest of the path gives exactly the same vertices.
+            struct Segment {
+                QBezier curve;
+                qreal tolerance;
+                QVector<QPointF> points;
+            };
+            static thread_local Segment segments[64][2];
+            auto &bucket = segments[qHashBits(&bezier, sizeof(bezier)) & 63];
+            const auto matches = [&](const Segment &s) {
+                return !s.points.isEmpty() && s.tolerance == threshold
+                    && !memcmp(&bezier, &s.curve, sizeof(bezier));
+            };
+            Segment &segment = bucket[0];
+            const Segment *hit = matches(segment) ? &segment : matches(bucket[1]) ? &bucket[1] : nullptr;
+            const int start = m_elements.size();
+            if (hit) {
+                const auto &points = hit->points;
+                m_elements.resize(start + points.size());
+                memcpy(m_elements.data() + start, points.constData(), points.size() * sizeof(QPointF));
+            } else {
+                bezier.addToPolygon(m_elements, threshold);
+                const int n = m_elements.size() - start;
+                if (n >= 8 && n <= 128) {
+                    qSwap(segment, bucket[1]);
+                    segment.curve = bezier;
+                    segment.tolerance = threshold;
+                    segment.points.resize(n);
+                    memcpy(segment.points.data(), m_elements.data() + start, n * sizeof(QPointF));
+                }
+            }
+        } else {
+            bezier.addToPolygon(m_elements, threshold);
+        }
+        const int first = m_element_types.size();
+        m_element_types.resize(m_elements.size());
+        std::fill(m_element_types.data() + first, m_element_types.data() + m_elements.size(),
+                  QPainterPath::LineToElement);
     }
     Q_ASSERT(m_elements.size() == m_element_types.size());
 }
@@ -149,12 +188,61 @@ QT_FT_Outline *QOutlineMapper::convertPath(const QVectorPath &path)
 #endif
     beginOutline(path.hasWindingFill() ? Qt::WindingFill : Qt::OddEvenFill);
 
+    // Flattening uses logical coordinates and the scale-dependent error
+    // tolerance. Reuse it for small repeated affine shapes, but only when
+    // no curve can have been replaced by an off-clip closing line.
+    struct Flattened {
+        QVector<qreal> input;
+        QVector<QPainterPath::ElementType> commands, lines;
+        QVector<QPointF> vertices;
+        int start;
+        qreal threshold;
+    };
+    static thread_local Flattened last;
+    const bool reusable = count >= 8 && count <= 128 && path.elements() && path.isCurved()
+            && m_transform.type() >= QTransform::TxRotate && m_transform.isAffine()
+            && QRectF(m_clip_rect).contains(m_transform.mapRect(path.controlPointRect()));
+    if (reusable && last.commands.size() == count && last.threshold == m_curve_threshold
+        && !memcmp(last.commands.constData(), path.elements(), count * sizeof(*path.elements()))
+        && !memcmp(last.input.constData(), path.points(), 2 * count * sizeof(qreal))) {
+        const int n = last.vertices.size();
+        m_elements.resize(n);
+        m_element_types.resize(n);
+        memcpy(m_elements.data(), last.vertices.constData(), n * sizeof(QPointF));
+        memcpy(m_element_types.data(), last.lines.constData(), n * sizeof(*path.elements()));
+        m_subpath_start = last.start;
+        endOutline();
+        return outline();
+    }
+
+    // Long stroke outlines contain a large number of short segments.
+    // Reserve once before appending, and use the actual flattened size
+    // for the device points below.
+    if (count >= 256 && count <= 65536) {
+        m_elements.reserve(count);
+        m_element_types.reserve(count);
+    }
     if (path.elements()) {
         // TODO: if we do closing of subpaths in convertElements instead we
         // could avoid this loop
         const QPainterPath::ElementType *elements = path.elements();
         const QPointF *points = reinterpret_cast<const QPointF *>(path.points());
 
+        // Editing a few control points often leaves most short cubics of
+        // the stroked outline intact. The ordinal only selects a slot.
+        // Require identical coordinates and tolerance, and never remember
+        // a curve that could have been replaced by an off-clip line.
+        struct Cubic {
+            QPointF input[4];
+            QPointF lines[12];
+            qreal threshold = 0;
+            int size = 0;
+        };
+        static thread_local QVector<Cubic> cubics;
+        constexpr int maxCubics = 256;
+        const bool reuseCubics = count >= 256 && count <= 4096 && m_transform.isAffine()
+                && QRectF(m_clip_rect).contains(m_transform.mapRect(path.controlPointRect()));
+        int ordinal = 0;
         for (int index = 0; index < count; ++index) {
             switch (elements[index]) {
                 case QPainterPath::MoveToElement:
@@ -167,10 +255,35 @@ QT_FT_Outline *QOutlineMapper::convertPath(const QVectorPath &path)
                     lineTo(points[index]);
                     break;
 
-                case QPainterPath::CurveToElement:
-                    curveTo(points[index], points[index+1], points[index+2]);
+                case QPainterPath::CurveToElement: {
+                    Cubic *c = nullptr;
+                    const int start = m_elements.size();
+                    if (reuseCubics && ordinal < maxCubics && start) {
+                        if (cubics.isEmpty())
+                            cubics.resize(maxCubics);
+                        c = &cubics[ordinal++];
+                    }
+                    if (c && c->size && c->threshold == m_curve_threshold
+                        && !memcmp(c->input, &m_elements.last(), sizeof(QPointF))
+                        && !memcmp(c->input + 1, points + index, 3 * sizeof(QPointF))) {
+                        m_elements.resize(start + c->size);
+                        m_element_types.resize(start + c->size);
+                        memcpy(m_elements.data() + start, c->lines, c->size * sizeof(QPointF));
+                        std::fill_n(m_element_types.data() + start, c->size, QPainterPath::LineToElement);
+                    } else {
+                        curveTo(points[index], points[index+1], points[index+2]);
+                        const int n = m_elements.size() - start;
+                        if (c && n > 1 && n <= int(sizeof(c->lines) / sizeof(QPointF))) {
+                            c->input[0] = m_elements.at(start - 1);
+                            memcpy(c->input + 1, points + index, 3 * sizeof(QPointF));
+                            memcpy(c->lines, m_elements.data() + start, n * sizeof(QPointF));
+                            c->threshold = m_curve_threshold;
+                            c->size = n;
+                        }
+                    }
                     index += 2;
                     break;
+                }
 
                 default:
                     break; // This will never hit..
@@ -187,6 +300,14 @@ QT_FT_Outline *QOutlineMapper::convertPath(const QVectorPath &path)
         m_element_types.resize(0);
     }
 
+    if (reusable && m_elements.size() > 0 && m_elements.size() <= 512) {
+        last.commands = QVector<QPainterPath::ElementType>(path.elements(), path.elements() + count);
+        last.input = QVector<qreal>(path.points(), path.points() + 2 * count);
+        last.vertices = QVector<QPointF>(m_elements.data(), m_elements.data() + m_elements.size());
+        last.lines = QVector<QPainterPath::ElementType>(m_element_types.data(), m_element_types.data() + m_element_types.size());
+        last.start = m_subpath_start;
+        last.threshold = m_curve_threshold;
+    }
     endOutline();
     return outline();
 }
@@ -203,6 +324,8 @@ void QOutlineMapper::endOutline()
 
     QPointF *elements = m_elements.data();
 
+    m_points.reserve(m_elements.size());
+    m_tags.reserve(m_elements.size());
     // Transform the outline
     if (m_transform.isIdentity()) {
         // Nothing to do
@@ -257,7 +380,20 @@ void QOutlineMapper::convertElements(const QPointF *elements,
                                        int element_count)
 {
 
-    if (types) {
+    if (types && element_count >= 128
+        && std::find(types, types + element_count, QPainterPath::CurveToElement) == types + element_count) {
+        // Most expanded strokes have already been flattened by curveTo().
+        // Reserve a contiguous output range and set all on-curve tags at once.
+        m_points.resize(element_count);
+        m_tags.resize(element_count);
+        memset(m_tags.data(), QT_FT_CURVE_TAG_ON, element_count);
+        auto *dst = m_points.data();
+        for (int i = 0; i < element_count; ++i) {
+            if (i && types[i] == QPainterPath::MoveToElement)
+                m_contours << i - 1;
+            dst[i] = {qreal_to_fixed_26_6(elements[i].x()), qreal_to_fixed_26_6(elements[i].y())};
+        }
+    } else if (types) {
         // Translate into FT coords
         const QPointF *e = elements;
         for (int i=0; i<element_count; ++i) {

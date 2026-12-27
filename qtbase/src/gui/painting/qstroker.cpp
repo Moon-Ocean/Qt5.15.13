@@ -142,14 +142,17 @@ public:
             Q_ASSERT(m_pos > 0);
             Q_ASSERT(m_pos < m_path->size());
 
-            m_curve = QBezier::fromPoints(QPointF(qt_fixed_to_real(m_path->at(m_pos-1).x),
+            const auto curve = QBezier::fromPoints(QPointF(qt_fixed_to_real(m_path->at(m_pos-1).x),
                                                   qt_fixed_to_real(m_path->at(m_pos-1).y)),
                                           QPointF(qt_fixed_to_real(e.x),
                                                   qt_fixed_to_real(e.y)),
                                           QPointF(qt_fixed_to_real(m_path->at(m_pos+1).x),
                                                   qt_fixed_to_real(m_path->at(m_pos+1).y)),
                                           QPointF(qt_fixed_to_real(m_path->at(m_pos+2).x),
-                                                  qt_fixed_to_real(m_path->at(m_pos+2).y))).toPolygon(m_curve_threshold);
+                                                  qt_fixed_to_real(m_path->at(m_pos+2).y)));
+            m_curve.clear();
+            m_curve.append(curve.pt1());
+            appendDashSegments(curve, 0);
             m_curve_index = 1;
             e.type = QPainterPath::LineToElement;
             e.x = m_curve.at(0).x();
@@ -162,6 +165,24 @@ public:
     }
 
 private:
+    // Dash positions depend on distance along the curve. Measure the
+    // deviation from linear interpolation at both control parameters,
+    // including tangential error near a cusp (as in SkContourMeasure).
+    void appendDashSegments(const QBezier &curve, int depth)
+    {
+        const QPointF delta = (curve.pt4() - curve.pt1()) / 3;
+        const QPointF a = curve.pt2() - curve.pt1() - delta;
+        const QPointF b = curve.pt3() - curve.pt4() + delta;
+        if (depth < 10 && (qAbs(a.x()) > m_curve_threshold || qAbs(a.y()) > m_curve_threshold
+                          || qAbs(b.x()) > m_curve_threshold || qAbs(b.y()) > m_curve_threshold)) {
+            const auto halves = curve.split();
+            appendDashSegments(halves.first, depth + 1);
+            appendDashSegments(halves.second, depth + 1);
+        } else {
+            m_curve.append(curve.pt4());
+        }
+    }
+
     const QDataBuffer<QStrokerOps::Element> *m_path;
     int m_pos;
     QPolygonF m_curve;
@@ -431,6 +452,24 @@ void QStroker::processCurrentSubpath()
 }
 
 
+// QLineF angles run counterclockwise in screen coordinates. A positive
+// determinant means the angle is in (180, 360), otherwise use the dot
+// product to distinguish acute and obtuse turns. Near axis boundaries
+// preserve QLineF's fuzzy angle semantics, including null tangents.
+static inline bool isInsideJoin(const QLineF &prev, const QLineF &next)
+{
+    const QPointF a = next.p1() - prev.p2();
+    const QPointF b = prev.p2() - prev.p1();
+    const qreal cross = a.x() * b.y() - a.y() * b.x();
+    const qreal dot = QPointF::dotProduct(a, b);
+    const qreal scale = (qAbs(a.x()) + qAbs(a.y())) * (qAbs(b.x()) + qAbs(b.y()));
+    const qreal tolerance = (sizeof(qreal) == 8 ? qreal(1e-10) : qreal(1e-4)) * scale;
+    if (qAbs(cross) > tolerance && qAbs(dot) > tolerance)
+        return cross > 0 || dot < 0;
+    const qreal angle = QLineF(prev.p2(), next.p1()).angleTo(prev);
+    return angle > 90 && !qFuzzyCompare(angle, qreal(90));
+}
+
 /*!
     \internal
 */
@@ -499,9 +538,7 @@ void QStroker::joinPoints(qfixed focal_x, qfixed focal_y, const QLineF &nextLine
     QLineF::IntersectionType type = prevLine.intersects(nextLine, &isect);
 
     if (join == FlatJoin) {
-        QLineF shortCut(prevLine.p2(), nextLine.p1());
-        qreal angle = shortCut.angleTo(prevLine);
-        if (type == QLineF::BoundedIntersection || (angle > 90 && !qFuzzyCompare(angle, (qreal)90))) {
+        if (type == QLineF::BoundedIntersection || isInsideJoin(prevLine, nextLine)) {
             emitLineTo(focal_x, focal_y);
             emitLineTo(qt_real_to_fixed(nextLine.x1()), qt_real_to_fixed(nextLine.y1()));
             return;
@@ -514,9 +551,7 @@ void QStroker::joinPoints(qfixed focal_x, qfixed focal_y, const QLineF &nextLine
             qreal appliedMiterLimit = qt_fixed_to_real(m_strokeWidth * m_miterLimit);
 
             // If we are on the inside, do the short cut...
-            QLineF shortCut(prevLine.p2(), nextLine.p1());
-            qreal angle = shortCut.angleTo(prevLine);
-            if (type == QLineF::BoundedIntersection || (angle > 90 && !qFuzzyCompare(angle, (qreal)90))) {
+            if (type == QLineF::BoundedIntersection || isInsideJoin(prevLine, nextLine)) {
                 emitLineTo(focal_x, focal_y);
                 emitLineTo(qt_real_to_fixed(nextLine.x1()), qt_real_to_fixed(nextLine.y1()));
                 return;
@@ -639,9 +674,7 @@ void QStroker::joinPoints(qfixed focal_x, qfixed focal_y, const QLineF &nextLine
                         qt_real_to_fixed(l1.x1()),
                         qt_real_to_fixed(l1.y1()));
         } else if (join == SvgMiterJoin) {
-            QLineF shortCut(prevLine.p2(), nextLine.p1());
-            qreal angle = shortCut.angleTo(prevLine);
-            if (type == QLineF::BoundedIntersection || (angle > 90 && !qFuzzyCompare(angle, (qreal)90))) {
+            if (type == QLineF::BoundedIntersection || isInsideJoin(prevLine, nextLine)) {
                 emitLineTo(focal_x, focal_y);
                 emitLineTo(qt_real_to_fixed(nextLine.x1()), qt_real_to_fixed(nextLine.y1()));
                 return;
@@ -662,6 +695,53 @@ void QStroker::joinPoints(qfixed focal_x, qfixed focal_y, const QLineF &nextLine
 }
 
 
+static constexpr int MaxOffsetSegments = 16;
+
+// Retain subdivided offsets locally. Neighbouring curves are independent:
+// moving a control point invalidates only its cubic and its joins. This
+// caches the geometry before mapping, clipping or painting.
+static int offsetSegments(const QBezier &curve, QBezier *out, qreal offset, qreal threshold)
+{
+    struct Entry {
+        QBezier input, segments[MaxOffsetSegments];
+        qreal offset, threshold;
+        int count = 0;
+    };
+    struct Cache {
+        Entry entries[128];
+        quint8 index[4096] = {};
+        unsigned next = 0;
+    };
+    static thread_local QScopedPointer<Cache> cache;
+    // Keep the lookup table sparse. A stale index after ring wraparound
+    // is harmless because every hit requires an exact geometry match.
+    const uint hash = qHashBits(&curve, sizeof(curve), 1);
+    const uint slot = (hash * 2654435769u) >> 20;
+    if (cache) {
+        const auto &entry = cache->entries[cache->index[slot]];
+        if (entry.count && entry.offset == offset && entry.threshold == threshold
+            && !memcmp(&entry.input, &curve, sizeof(curve))) {
+            memcpy(out, entry.segments, entry.count * sizeof(QBezier));
+            return entry.count;
+        }
+    }
+    const int n = curve.shifted(out, MaxOffsetSegments, offset, threshold);
+    // Allocate only for curves expensive enough to require subdivision.
+    if (n >= 2) {
+        if (!cache)
+            cache.reset(new Cache);
+        const quint8 index = quint8(cache->next++ & 127);
+        cache->index[slot] = index;
+        auto &entry = cache->entries[index];
+        entry.input = curve;
+        entry.offset = offset;
+        entry.threshold = threshold;
+        memcpy(entry.segments, out, n * sizeof(QBezier));
+        entry.count = n;
+    }
+    return n;
+}
+
 /*
    Strokes a subpath side using the \a it as source. Results are put into
    \a stroke. The function returns \c true if the subpath side was closed.
@@ -675,8 +755,7 @@ template <class Iterator> bool qt_stroke_side(Iterator *it,
                                               QLineF *startTangent)
 {
     // Used in CurveToElement section below.
-    const int MAX_OFFSET = 16;
-    QBezier offsetCurves[MAX_OFFSET];
+    QBezier offsetCurves[MaxOffsetSegments];
 
     Q_ASSERT(it->hasNext()); // The initaial move to
     QStrokerOps::Element first_element = it->next();
@@ -707,9 +786,16 @@ template <class Iterator> bool qt_stroke_side(Iterator *it,
             QLineF line(qt_fixed_to_real(prev.x), qt_fixed_to_real(prev.y),
                         qt_fixed_to_real(e.x), qt_fixed_to_real(e.y));
             if (line.p1() != line.p2()) {
-                QLineF normal = line.normalVector();
-                normal.setLength(offset);
-                line.translate(normal.dx(), normal.dy());
+                const qreal dx = line.dx(), dy = line.dy();
+                const qreal lengthSquared = dx * dx + dy * dy;
+                if (lengthSquared >= std::numeric_limits<qreal>::min() && qIsFinite(lengthSquared)) {
+                    const qreal length = qSqrt(lengthSquared);
+                    line.translate(dy / length * offset, -dx / length * offset);
+                } else {
+                    QLineF normal = line.normalVector();
+                    normal.setLength(offset);
+                    line.translate(normal.dx(), normal.dy());
+                }
 
                 // If we are starting a new subpath, move to correct starting point.
                 if (first) {
@@ -745,10 +831,7 @@ template <class Iterator> bool qt_stroke_side(Iterator *it,
                                     QPointF(qt_fixed_to_real(e.x), qt_fixed_to_real(e.y)),
                                     QPointF(qt_fixed_to_real(cp2.x), qt_fixed_to_real(cp2.y)),
                                     QPointF(qt_fixed_to_real(ep.x), qt_fixed_to_real(ep.y)));
-            int count = bezier.shifted(offsetCurves,
-                                       MAX_OFFSET,
-                                       offset,
-                                       stroker->curveThreshold());
+            int count = offsetSegments(bezier, offsetCurves, offset, stroker->curveThreshold());
 
             if (count) {
                 // If we are starting a new subpath, move to correct starting point

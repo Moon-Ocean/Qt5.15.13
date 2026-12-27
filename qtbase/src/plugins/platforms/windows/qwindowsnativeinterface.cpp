@@ -289,6 +289,12 @@ bool QWindowsNativeInterface::isTabletMode()
 
 QFunctionPointer QWindowsNativeInterface::platformFunction(const QByteArray &function) const
 {
+    if (function == "windowsPreferredFallbacksV1"
+            && !(QWindowsIntegration::instance()->options() & QWindowsIntegration::FontDatabaseFreeType))
+        return QFunctionPointer(QWindowsFontDatabase::preferredFallbacks);
+    if (function == "windowsMissingFamilyFallbacksV1"
+            && !(QWindowsIntegration::instance()->options() & QWindowsIntegration::FontDatabaseFreeType))
+        return QFunctionPointer(QWindowsFontDatabase::missingFamilyFallbacks);
     if (function == QWindowsWindowFunctions::setTouchWindowTouchTypeIdentifier())
         return QFunctionPointer(QWindowsWindow::setTouchWindowTouchTypeStatic);
     if (function == QWindowsWindowFunctions::setHasBorderInFullScreenIdentifier())

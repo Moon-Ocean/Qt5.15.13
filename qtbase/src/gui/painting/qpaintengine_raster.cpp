@@ -74,6 +74,10 @@
 #include "qrgba64_p.h"
 
 #include "qpaintengine_raster_p.h"
+#include "qrasternodecache_p.h"
+#ifdef Q_OS_WIN
+#include "qwindowsglyphbatch_p.h"
+#endif
 //   #include "qbezier_p.h"
 #include "qoutlinemapper_p.h"
 
@@ -203,6 +207,910 @@ struct ClipData
     QClipData *newClip;
     Qt::ClipOperation operation;
 };
+
+#if defined(QT_COMPILER_SUPPORTS_AVX2)
+extern void qt_opaqueSpans_avx2(uchar *, int, const QSpan *, int, uint);
+#endif
+
+// Cache device-space coverage only. The brush, destination, composition and
+// painter clip are always evaluated by the current span processor.
+template <typename Render>
+static void runRasterBatch(int count, const Render &render, int workerLimit = 3);
+
+namespace {
+// Avoid dispatching a bulk memory fill for each short scanline.
+static Q_ALWAYS_INLINE void fillRun(uint *dst, uint color, int n)
+{
+#if defined(__SSE2__) || defined(__ARM_NEON__)
+    if (n >= 4 && n <= 128) {
+#  if defined(__SSE2__)
+        const auto v = _mm_set1_epi32(color);
+        const auto store = [=](uint *p) { _mm_storeu_si128(reinterpret_cast<__m128i *>(p), v); };
+#  else
+        const auto v = vdupq_n_u32(color);
+        const auto store = [=](uint *p) { vst1q_u32(p, v); };
+#  endif
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            store(dst + i);
+            store(dst + i + 4);
+            store(dst + i + 8);
+            store(dst + i + 12);
+        }
+        for (; i + 4 <= n; i += 4)
+            store(dst + i);
+        if (i < n)
+            store(dst + n - 4);
+        return;
+    }
+#endif
+    qt_memfill(dst, color, n);
+}
+
+static bool paintSolidRuns(bool opaque, const QSpan *spans, int count, ProcessSpans blend, void *data, int dx, int dy)
+{
+    if (blend == qt_span_clip || blend == qt_span_fill_clipped)
+        return false;
+    auto *brush = static_cast<QSpanData *>(data);
+    if (brush->type != QSpanData::Solid || !brush->solidColor.isOpaque())
+        return false;
+    auto *rb = brush->rasterBuffer;
+    if ((rb->format != QImage::Format_RGB32 && rb->format != QImage::Format_ARGB32_Premultiplied)
+        || (rb->compositionMode != QPainter::CompositionMode_Source
+            && rb->compositionMode != QPainter::CompositionMode_SourceOver))
+        return false;
+#ifdef Q_OS_WIN
+    if (rb->textOutlineCoverage)
+        return false;
+#endif
+    const bool clipped = blend == qt_span_fill_clipRect;
+    if (!clipped && blend != brush->unclipped_blend)
+        return false;
+    const QRect bounds = clipped ? brush->clip->clipRect : QRect(0, 0, rb->width(), rb->height());
+    const int xmin = bounds.left() - dx, xmax = bounds.right() + 1 - dx;
+    const int ymin = bounds.top() - dy, ymax = bounds.bottom() - dy;
+    const uint color = brush->solidColor.toArgb32();
+#if defined(QT_COMPILER_SUPPORTS_AVX2)
+    if (opaque && !clipped && !dx && !dy && qCpuHasFeature(ArchHaswell)) {
+        qt_opaqueSpans_avx2(rb->buffer(), rb->bytesPerLine(), spans, count, color);
+        return true;
+    }
+#else
+    Q_UNUSED(opaque);
+#endif
+    uint levels[256];
+    const bool lookup = count >= 1024;
+    if (lookup) {
+        for (uint i = 0; i < 256; ++i)
+            levels[i] = BYTE_MUL(color, i);
+    }
+    if (!clipped && !dx && !dy) {
+        const auto paint = [&](int begin, int end) {
+            for (int i = begin; i < end; ++i) {
+                const QSpan &span = spans[i];
+                uint *dst = reinterpret_cast<uint *>(rb->scanLine(span.y)) + span.x;
+                const uint alpha = span.coverage;
+                if (alpha == 255) {
+                    if (span.len == 1)
+                        *dst = color;
+                    else
+                        fillRun(dst, color, span.len);
+                } else {
+                    const uint ink = lookup ? levels[alpha] : BYTE_MUL(color, alpha);
+                    for (int j = 0; j < span.len; ++j)
+                        dst[j] = ink + BYTE_MUL(dst[j], 255 - alpha);
+                }
+            }
+        };
+        if (!opaque && count >= 24576) {
+            // AA spans arrive in scan order. Partition only on row
+            // boundaries so workers never touch the same destination.
+            QAtomicInt next(0);
+            runRasterBatch(8, [&] {
+                for (;;) {
+                    const int part = next.fetchAndAddRelaxed(1);
+                    if (part >= 8)
+                        break;
+                    int begin = part * count / 8;
+                    int end = (part + 1) * count / 8;
+                    while (begin && begin < count && spans[begin - 1].y == spans[begin].y)
+                        ++begin;
+                    while (end < count && spans[end - 1].y == spans[end].y)
+                        ++end;
+                    paint(begin, end);
+                }
+            });
+        } else {
+            paint(0, count);
+        }
+        return true;
+    }
+    for (int i = 0; i < count; ++i) {
+        const QSpan &span = spans[i];
+        const int y = span.y;
+        if (y < ymin || y > ymax)
+            continue;
+        const int start = qMax(xmin, int(span.x));
+        const int end = qMin(xmax, span.x + span.len);
+        if (end <= start)
+            continue;
+        uint *dst = reinterpret_cast<uint *>(rb->scanLine(y + dy)) + (start + dx);
+        const int n = end - start;
+        const uint alpha = span.coverage;
+        if (alpha == 255) {
+            if (n == 1)
+                *dst = color;
+            else
+                fillRun(dst, color, n);
+        } else {
+            const uint ink = lookup ? levels[alpha] : BYTE_MUL(color, alpha);
+            for (int j = 0; j < n; ++j)
+                dst[j] = ink + BYTE_MUL(dst[j], 255 - alpha);
+        }
+    }
+    return true;
+}
+
+struct RasterCoverage
+{
+    QVector<QT_FT_Vector> points;
+    QVector<int> contours;
+    QByteArray tags;
+    QVector<QSpan> spans;
+    QVector<int> batchSizes;
+    QVector<qreal> vertices;
+    QVector<QPainterPath::ElementType> elements;
+    QTransform matrix;
+    QRect deviceBounds;
+    uint pathHints = 0;
+    bool opaque = false;
+    QRect clippedBounds;
+    int flags = 0;
+    int x = 0;
+    int y = 0;
+
+    bool matches(const QT_FT_Outline &o, int mode, int dx, int dy) const
+    {
+        if (flags != mode || points.size() != o.n_points || contours.size() != o.n_contours
+            || memcmp(contours.constData(), o.contours, o.n_contours * sizeof(int))
+            || memcmp(tags.constData(), o.tags, o.n_points))
+            return false;
+        if (!dx && !dy)
+            return !memcmp(points.constData(), o.points, o.n_points * sizeof(QT_FT_Vector));
+        const auto *p = points.constData();
+        for (int i = 0; i < o.n_points; ++i)
+            if (p[i].x + dx * 64 != o.points[i].x || p[i].y + dy * 64 != o.points[i].y)
+                return false;
+        return true;
+    }
+
+    void replay(ProcessSpans blend, void *data, int dx, int dy) const
+    {
+        // Coverage generated inside the current rectangular clip can
+        // use contiguous scanlines without clipping every span again.
+        if (!dx && !dy && blend == qt_span_fill_clipRect && deviceBounds.isValid()) {
+            auto *brush = static_cast<QSpanData *>(data);
+            if (brush->type == QSpanData::Solid && brush->unclipped_blend
+                && brush->clip->clipRect.contains(deviceBounds))
+                blend = brush->unclipped_blend;
+        }
+        // Keep a reference across callbacks, including reentrant paint devices.
+        if (paintSolidRuns(opaque, spans.constData(), spans.size(), blend, data, dx, dy))
+            return;
+        const auto saved = spans;
+        if (!batchSizes.isEmpty()) {
+            // Gradient and texture interpolation can restart at each callback.
+            const auto sizes = batchSizes;
+            int start = 0;
+            QVarLengthArray<QSpan, 256> scratch;
+            for (int n : sizes) {
+                const auto *src = saved.constData() + start;
+                if (dx || dy || blend == qt_span_fill_clipRect) {
+                    scratch.resize(n);
+                    for (int i = 0; i < n; ++i) {
+                        scratch[i] = src[i];
+                        scratch[i].x += dx;
+                        scratch[i].y += dy;
+                    }
+                    src = scratch.constData();
+                }
+                blend(n, src, data);
+                start += n;
+            }
+            return;
+        }
+        if (!dx && !dy && blend != qt_span_fill_clipRect) {
+            blend(saved.size(), saved.constData(), data);
+            return;
+        }
+        // Rectangular clip processors edit their input. Trim invisible
+        // rows before copying and never hand them the retained span buffer.
+        int begin = 0;
+        int end = saved.size();
+        if (blend == qt_span_fill_clipRect && end > 256) {
+            const QRect clip = static_cast<QSpanData *>(data)->clip->clipRect;
+            const auto before = [](const QSpan &span, int y) { return span.y < y; };
+            begin = int(std::lower_bound(saved.cbegin(), saved.cend(), clip.top() - dy, before) - saved.cbegin());
+            end = int(std::lower_bound(saved.cbegin(), saved.cend(), clip.bottom() + 1 - dy, before) - saved.cbegin());
+        }
+        QSpan translated[256];
+        for (int i = begin; i < end; i += 256) {
+            const int n = qMin(256, end - i);
+            if (!dx && !dy) {
+                memcpy(translated, saved.constData() + i, n * sizeof(QSpan));
+                blend(n, translated, data);
+                continue;
+            }
+            for (int j = 0; j < n; ++j) {
+                translated[j] = saved[i+j];
+                translated[j].x += dx;
+                translated[j].y += dy;
+            }
+            blend(n, translated, data);
+        }
+    }
+};
+
+struct RasterRecorder
+{
+    ProcessSpans callback;
+    void *data;
+    QVector<QSpan> spans;
+    bool overflow;
+    QVector<int> *batchSizes;
+    bool opaque = false;
+
+    static void record(int n, const QSpan *src, void *opaque)
+    {
+        auto &r = *static_cast<RasterRecorder *>(opaque);
+        if (!r.overflow && n > 0) {
+            const int used = r.spans.size();
+            if (n > 49152 - used) {
+                r.overflow = true;
+            } else {
+                if (r.batchSizes)
+                    r.batchSizes->append(n);
+                r.spans.resize(used + n);
+                memcpy(r.spans.data() + used, src, n * sizeof(QSpan));
+            }
+        }
+        if (!r.opaque || !paintSolidRuns(true, src, n, r.callback, r.data, 0, 0))
+            r.callback(n, src, r.data);
+    }
+};
+
+// The symmetric difference of two aliased odd-even fills consists
+// only of the edited edges. Close each version of the changed subpath
+// with the same chord. The two chords cancel, even for self-intersections.
+static bool updateParity(QRasterPaintEnginePrivate *d, const QVectorPath &path,
+                         RasterCoverage &old, const QRasterPaintEngineState *state)
+{
+    const int count = path.elementCount();
+    const auto *types = path.elements();
+    if (!old.opaque || old.flags != QT_FT_OUTLINE_EVEN_ODD_FILL || old.deviceBounds != d->deviceRect
+        || old.pathHints != path.hints() || old.elements.size() != count
+        || old.matrix != state->matrix || old.spans.isEmpty()
+        || memcmp(old.elements.constData(), types, count * sizeof(*types)))
+        return false;
+    const auto *a = old.vertices.constData();
+    const auto *b = path.points();
+    int first = 0, last = count - 1;
+    const auto same = [&](int i) { return !memcmp(a + 2*i, b + 2*i, 2 * sizeof(qreal)); };
+    if (!same(0) || !same(last))
+        return false;
+    while (first < last && same(first + 1))
+        ++first;
+    while (last > first && same(last - 1))
+        --last;
+    if (first == last)
+        return false;
+    // Extend to unchanged endpoints. A cubic has two controls and
+    // an endpoint, the latter two both marked CurveToDataElement.
+    while (first && (types[first + 1] == QPainterPath::CurveToDataElement))
+        --first;
+    while (last + 1 < count && types[last + 1] == QPainterPath::CurveToDataElement)
+        ++last;
+    const int n = last - first + 1;
+    if (n * 2 > count || n > 128)
+        return false;
+    for (int i = first + 1; i <= last; ++i)
+        if (types[i] == QPainterPath::MoveToElement)
+            return false;
+
+    // Both outlines must use the same unclipped affine flattening.
+    const QRectF clip(d->outlineMapper->m_clip_rect);
+    if (!clip.contains(state->matrix.mapRect(path.controlPointRect())))
+        return false;
+    const QVectorPath prior(a, count, types);
+    if (!clip.contains(state->matrix.mapRect(prior.controlPointRect())))
+        return false;
+    QVarLengthArray<qreal, 128> points(n * 4);
+    QVarLengthArray<QPainterPath::ElementType, 64> commands(n * 2);
+    memcpy(points.data(), a + 2*first, 2*n * sizeof(qreal));
+    memcpy(points.data() + 2*n, b + 2*first, 2*n * sizeof(qreal));
+    memcpy(commands.data(), types + first, n * sizeof(*types));
+    commands[0] = QPainterPath::MoveToElement;
+    memcpy(commands.data() + n, commands.constData(), n * sizeof(*types));
+    const QVectorPath patch(points.constData(), 2*n, commands.constData());
+    auto *delta = d->outlineMapper->convertPath(patch);
+    if (!delta)
+        return false;
+    RasterRecorder changes{[](int, const QSpan *, void *) {}, nullptr, {}, false, nullptr};
+    d->rasterize(delta, RasterRecorder::record, static_cast<void *>(&changes), nullptr);
+    if (changes.overflow || changes.spans.size() + old.spans.size() > 49152)
+        return false;
+
+    // The old flattened vertices no longer describe this entry.
+    old.points.clear();
+    memcpy(old.vertices.data() + 2*first, b + 2*first, 2*n * sizeof(qreal));
+    if (changes.spans.isEmpty())
+        return true;
+    QVector<QSpan> result;
+
+    // Merge two sorted lists of disjoint, fully covered runs. Only
+    // overlaps require splitting. Coalesce touching runs so repeated
+    // edits don't leave a trail of one-pixel fragments.
+    auto *diff = changes.spans.data();
+    const auto *stop = diff + changes.spans.size();
+    result.resize(old.spans.size() + changes.spans.size());
+    auto *begin = result.data(), *out = begin;
+    const auto emitRun = [&](QSpan span) {
+        if (out != begin && out[-1].y == span.y && out[-1].x + out[-1].len == span.x)
+            out[-1].len += span.len;
+        else
+            *out++ = span;
+    };
+    const auto *src = old.spans.constData(), *endSrc = src + old.spans.size();
+    while (src != endSrc && diff != stop) {
+        QSpan span = *src++;
+        if (span.y < diff->y) {
+            *out++ = span;
+            continue;
+        }
+        while (diff != stop && (diff->y < span.y
+               || (diff->y == span.y && diff->x < span.x + span.len))) {
+            const int right = diff->x + diff->len;
+            if (diff->y < span.y || right <= span.x) {
+                emitRun(*diff++);
+                continue;
+            }
+            if (span.x != diff->x)
+                emitRun({qMin(span.x, diff->x), ushort(qAbs(span.x - diff->x)), span.y, 255});
+            const int end = span.x + span.len;
+            if (right > end) {
+                diff->x = short(end);
+                diff->len = ushort(right - end);
+                span.len = 0;
+                break;
+            }
+            ++diff;
+            span.x = short(right);
+            span.len = ushort(end - right);
+            if (!span.len)
+                break;
+        }
+        if (span.len)
+            emitRun(span);
+    }
+    while (diff != stop)
+        emitRun(*diff++);
+    if (src != endSrc) {
+        emitRun(*src++);
+        memcpy(out, src, (endSrc - src) * sizeof(QSpan));
+        out += endSrc - src;
+    }
+    result.resize(int(out - begin));
+    old.spans.swap(result);
+    return true;
+}
+
+// The prefix and suffix of every closed contour identify matching edges.
+// Include the common endpoint on each side of an edit. Outside the resulting
+// box the changed edges form a closed loop with zero net winding.
+static bool changedArea(const RasterCoverage &old, const RasterCoverage &current,
+                        QRect *bounds, bool *patch)
+{
+    if (old.deviceBounds != current.deviceBounds || old.flags != current.flags
+        || old.contours.size() != current.contours.size() || old.contours.size() > 32
+        || old.points.isEmpty() || old.spans.isEmpty()
+        || old.tags.count(char(QT_FT_CURVE_TAG_ON)) != old.tags.size()
+        || current.tags.count(char(QT_FT_CURVE_TAG_ON)) != current.tags.size())
+        return false;
+    const auto *a = old.points.constData();
+    const auto *b = current.points.constData();
+    int first = 0, next = 0, top = INT_MAX, bottom = INT_MIN;
+    int left = INT_MAX, right = INT_MIN;
+    for (int c = 0; c < current.contours.size(); ++c) {
+        int end = old.contours[c], last = current.contours[c];
+        if (end < first || last < next || a[first].x != b[next].x || a[first].y != b[next].y
+            || a[end].x != b[last].x || a[end].y != b[last].y)
+            return false;
+        int i = first, j = next;
+        first = end + 1;
+        next = last + 1;
+        while (i < end && j < last && a[i+1].x == b[j+1].x && a[i+1].y == b[j+1].y) {
+            ++i;
+            ++j;
+        }
+        if (i == end && j == last)
+            continue;
+        while (i < end && j < last && a[end-1].x == b[last-1].x && a[end-1].y == b[last-1].y) {
+            --end;
+            --last;
+        }
+        // The two sides of an open stroke traverse the same edit in
+        // opposite directions. Exclude an unchanged chain between them.
+        int a0 = end, b0 = last, a1 = end, b1 = last;
+        if (end - i > 128 && last - j > 128) {
+            const int mid = (i + end) / 2;
+            const int center = (j + last) / 2;
+            const auto equal = [&](int u, int v) {
+                return a[u].x == b[v].x && a[u].y == b[v].y;
+            };
+            for (int k = center - 16; k <= center + 16; ++k) {
+                if (!equal(mid, k))
+                    continue;
+                a0 = a1 = mid;
+                b0 = b1 = k;
+                while (a0 > i && b0 > j && equal(a0 - 1, b0 - 1)) {
+                    --a0;
+                    --b0;
+                }
+                while (a1 < end && b1 < last && equal(a1 + 1, b1 + 1)) {
+                    ++a1;
+                    ++b1;
+                }
+                break;
+            }
+        }
+        for (; i <= end; ++i) {
+            left = qMin(left, a[i].x);
+            right = qMax(right, a[i].x);
+            top = qMin(top, a[i].y);
+            bottom = qMax(bottom, a[i].y);
+            if (i == a0 && a1 > a0)
+                i = a1 - 1;
+        }
+        for (; j <= last; ++j) {
+            left = qMin(left, b[j].x);
+            right = qMax(right, b[j].x);
+            top = qMin(top, b[j].y);
+            bottom = qMax(bottom, b[j].y);
+            if (j == b0 && b1 > b0)
+                j = b1 - 1;
+        }
+    }
+    if (top > bottom)
+        return false;
+    const int y = (top >> 6) - 1;
+    const int height = (bottom >> 6) + 2 - y;
+    const int x = (left >> 6) - 1;
+    const int width = (right >> 6) + 2 - x;
+    if (width * 4 < bounds->width() * 3 && height * 4 >= bounds->height()
+        && (width * 2 < bounds->width() || old.spans.size() < 16384)) {
+        *bounds = QRect(x, y, width, height).intersected(current.deviceBounds);
+        *patch = !bounds->isEmpty();
+        return *patch;
+    }
+    if (height * 4 >= bounds->height() * 3)
+        return false;
+    *bounds = QRect(bounds->x(), y, bounds->width(), height).intersected(current.deviceBounds);
+    return !bounds->isEmpty();
+}
+
+// Replace only the affected columns. Both inputs are ordered by (y,x).
+// A run straddling the patch can contribute to both unchanged sides.
+static void replaceCoverage(const QRect &box, const QVector<QSpan> &previous, QVector<QSpan> &patch)
+{
+    const int left = box.left(), right = box.right() + 1;
+    QVector<QSpan> result(previous.size() + patch.size() + box.height());
+    auto *begin = result.data(), *out = begin;
+    const auto *a = previous.constData(), *end = a + previous.size();
+    const auto *b = patch.constData(), *stop = b + patch.size();
+    const auto append = [&](QSpan span) {
+        if (out != begin && out[-1].y == span.y && out[-1].x + out[-1].len == span.x
+            && out[-1].coverage == span.coverage)
+            out[-1].len += span.len;
+        else
+            *out++ = span;
+    };
+    for (int y = box.top(); y <= box.bottom(); ++y) {
+        const auto *first = a;
+        while (a != end && (a->y < y || (a->y == y && a->x + a->len <= left)))
+            ++a;
+        if (first != a) {
+            memcpy(out, first, (a - first) * sizeof(QSpan));
+            out += a - first;
+        }
+        if (a != end && a->y == y && a->x < left)
+            append({a->x, ushort(left - a->x), a->y, a->coverage});
+        while (b != stop && b->y == y)
+            append(*b++);
+        while (a != end && a->y == y && a->x < right) {
+            const int x = a->x + a->len;
+            if (x > right)
+                append({short(right), ushort(x - right), a->y, a->coverage});
+            ++a;
+        }
+    }
+    if (a != end) {
+        memcpy(out, a, (end - a) * sizeof(QSpan));
+        out += end - a;
+    }
+    result.resize(int(out - begin));
+    patch.swap(result);
+}
+
+// Each band has its own raster state. Only the caller may invoke the
+// paint engine's clip and blend callbacks. Assemble bands in scan order.
+static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, QVector<QSpan> &result,
+                        const QVector<QSpan> &previous, bool patch)
+{
+    struct Band {
+        QVector<QSpan> spans;
+        bool failed = false;
+        static void append(int n, const QSpan *src, void *ptr)
+        {
+            auto *band = static_cast<Band *>(ptr);
+            const int pos = band->spans.size();
+            if (pos + n > 49152) {
+                band->failed = true;
+                return;
+            }
+            band->spans.resize(pos + n);
+            memcpy(band->spans.data() + pos, src, n * sizeof(QSpan));
+        }
+    };
+    // Large polygons with few long edges have uneven scanline density.
+    // Give the workers extra bands without repeating long path walks.
+    const int count = patch && bounds.width() * bounds.height() <= 65536 ? 1
+            : outline->n_points <= 256 && bounds.height() >= 512 ? 8 : 4;
+    static thread_local Band bands[8];
+    for (auto &band : bands) {
+        band.failed = false;
+        band.spans.resize(0);
+    }
+    // Keep only whole contours. A contour whose control points are
+    // entirely above or below a band cannot affect its winding.
+    constexpr int maxContours = 64;
+    QVarLengthArray<QT_FT_Vector, 512> points;
+    QT_FT_Outline reduced;
+    int contoursEnd[maxContours];
+    if (patch && outline->n_points >= 256 && outline->n_contours <= maxContours) {
+        // changedArea verified a polygonal outline. A chain entirely
+        // outside one side of the patch contributes only net winding.
+        // Keep its endpoints and all edges crossing the clip intact.
+        points.resize(outline->n_points);
+        const int l = bounds.left() * 64, r = (bounds.right() + 1) * 64;
+        int n = 0, first = 0;
+        for (int c = 0; c < outline->n_contours; ++c) {
+            const int end = outline->contours[c];
+            const auto *src = outline->points;
+            for (int i = first; i <= end; ++i) {
+                if (i != first && i != end
+                    && ((src[i].x < l && src[i-1].x < l && src[i+1].x < l)
+                        || (src[i].x >= r && src[i-1].x >= r && src[i+1].x >= r)))
+                    continue;
+                points[n++] = src[i];
+            }
+            contoursEnd[c] = n - 1;
+            first = end + 1;
+        }
+        reduced = *outline;
+        reduced.points = points.data();
+        reduced.contours = contoursEnd;
+        reduced.n_points = n;
+        outline = &reduced;
+    }
+    int low[maxContours], high[maxContours];
+    const int contours = outline->n_contours;
+    const bool trim = contours > 1 && contours <= maxContours && outline->n_points >= 512;
+    if (trim) {
+        int first = 0;
+        for (int j = 0; j < contours; ++j) {
+            const int last = outline->contours[j];
+            int top = outline->points[first].y, bottom = top;
+            for (int k = first + 1; k <= last; ++k) {
+                top = qMin(top, outline->points[k].y);
+                bottom = qMax(bottom, outline->points[k].y);
+            }
+            low[j] = top;
+            high[j] = bottom;
+            first = last + 1;
+        }
+    }
+    auto *jobs = bands;
+    QAtomicInt next(0);
+    runRasterBatch(count * 2, [&] {
+        // The C rasterizer uses the pool as scratch, invokes only Band::append
+        // and holds no pointers after returning. Keep a bounded pool per thread.
+        static thread_local QByteArray pool;
+        const int bytes = 1024 * 1024;
+        for (;;) {
+            const int job = next.fetchAndAddRelaxed(1);
+            if (job >= count)
+                break;
+            const int i = count == 8 ? (job & 1 ? 4 + job / 2 : 3 - job / 2) : job;
+            const int y0 = bounds.y() + bounds.height() * i / count;
+            const int y1 = bounds.y() + bounds.height() * (i + 1) / count;
+            QT_FT_Outline slice = *outline;
+            int ends[maxContours];
+            if (trim) {
+                const auto outside = [&](int j) { return high[j] < y0 * 64 || low[j] >= y1 * 64; };
+                int first = 0, last = contours - 1;
+                while (first <= last && outside(first))
+                    ++first;
+                if (first > last)
+                    continue;
+                while (outside(last))
+                    --last;
+                const int offset = first ? outline->contours[first - 1] + 1 : 0;
+                slice.points += offset;
+                slice.tags += offset;
+                slice.n_contours = last - first + 1;
+                slice.n_points = outline->contours[last] + 1 - offset;
+                for (int j = first; j <= last; ++j)
+                    ends[j - first] = outline->contours[j] - offset;
+                slice.contours = ends;
+            }
+            if (pool.isEmpty())
+                pool.resize(bytes + 15);
+            QT_FT_Raster raster;
+            if (qt_ft_grays_raster.raster_new(&raster)) {
+                jobs[i].failed = true;
+                continue;
+            }
+            const quintptr aligned = (quintptr(pool.data()) + 15) & ~quintptr(15);
+            qt_ft_grays_raster.raster_reset(raster, reinterpret_cast<uchar *>(aligned), bytes);
+            QT_FT_Raster_Params params = {};
+            params.source = &slice;
+            params.flags = QT_FT_RASTER_FLAG_DIRECT | QT_FT_RASTER_FLAG_CLIP
+                         | QT_FT_RASTER_FLAG_AA | QT_FT_RASTER_FLAG_DENSE;
+            params.clip_box = { bounds.x(), y0, bounds.right() + 1, y1 };
+            params.gray_spans = Band::append;
+            params.user = jobs + i;
+            if (qt_ft_grays_raster.raster_render(raster, &params))
+                jobs[i].failed = true;
+            qt_ft_grays_raster.raster_done(raster);
+        }
+    });
+    int size = 0;
+    for (const auto &band : bands) {
+        size += band.spans.size();
+        // Apply the limit per band. Otherwise a dense outline can
+        // unnecessarily repeat the entire rasterization on the caller.
+        if (band.failed)
+            return false;
+    }
+    const auto before = [](const QSpan &span, int y) { return span.y < y; };
+    const auto begin = previous.cbegin(), end = previous.cend();
+    const auto head = std::lower_bound(begin, end, bounds.top(), before);
+    const auto tail = std::lower_bound(head, end, bounds.bottom() + 1, before);
+    size += int((head - begin) + (end - tail));
+    if (size > 4 * 49152)
+        return false;
+    result.resize(size);
+    auto *dst = result.data();
+    if (head != begin) {
+        memcpy(dst, begin, (head - begin) * sizeof(QSpan));
+        dst += head - begin;
+    }
+    for (const auto &band : bands) {
+        if (!band.spans.isEmpty()) {
+            memcpy(dst, band.spans.constData(), band.spans.size() * sizeof(QSpan));
+            dst += band.spans.size();
+        }
+    }
+    if (end != tail)
+        memcpy(dst, tail, (end - tail) * sizeof(QSpan));
+    return true;
+}
+
+// Integer translation preserves coverage unless the device cut the outline.
+// Clipped entries require identical device bounds and zero translation.
+static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path,
+                           ProcessSpans blend, void *data, const QRasterPaintEngineState *state)
+{
+    const bool aa = state->flags.antialiased;
+    const bool legacy = state->flags.legacy_rounding;
+    const bool preserveBatches = blend && blend != qt_span_clip
+            && static_cast<QSpanData *>(data)->type != QSpanData::Solid;
+    const int options = (aa ? 0x10000 : 0) | (legacy ? 0x20000 : 0) | (preserveBatches ? 0x40000 : 0);
+    QRect bounds = d->deviceRect;
+    // Gradient and texture fetchers can round differently when a span
+    // batch starts at a different sample. Preserve their original batching.
+    const bool canSplit = aa && blend && !preserveBatches;
+    // Small repeated shapes are cheaper to cache once against the device
+    // and replay at different offsets, including across the clip boundary.
+    if (canSplit && blend == qt_span_fill_clipRect && path.elementCount() >= 32) {
+        const QRect clipped = bounds.intersected(static_cast<QSpanData *>(data)->clip->clipRect);
+        if (clipped.height() >= 96 && qint64(clipped.width()) * clipped.height() >= 65536)
+            bounds = clipped;
+    }
+    const int count = path.elementCount();
+    const bool keepSource = count >= 24 && count <= 4096 && path.elements()
+                            && state->matrix.isAffine() && blend;
+    // Affine copies often have distinct subpixel phases, defeating integer
+    // translation reuse. Look up small curved fills by their exact source.
+    const bool affineCurve = canSplit && count >= 4 && count < 24 && path.elements()
+            && (path.hints() & QVectorPath::CurvedShapeMask)
+            && state->matrix.type() >= QTransform::TxRotate && state->matrix.isAffine();
+    static thread_local QRasterNodeCache<uint, RasterCoverage> curves(1024 * 1024);
+    uint key = 0;
+    const auto matchesSource = [&](const RasterCoverage &entry) {
+        return entry.elements.size() == count && entry.pathHints == path.hints()
+                && (entry.flags & 0x70000) == options && entry.deviceBounds == bounds
+                && entry.matrix == state->matrix
+                && !memcmp(entry.elements.constData(), path.elements(), count * sizeof(*path.elements()))
+                && !memcmp(entry.vertices.constData(), path.points(), 2 * count * sizeof(qreal));
+    };
+    if (affineCurve) {
+        key = qHashBits(path.points(), 2 * count * sizeof(qreal), qHash(state->matrix));
+        if (const auto *hit = curves.object(key)) {
+            if (matchesSource(*hit)) {
+                hit->replay(blend, data, 0, 0);
+                return;
+            }
+        }
+    }
+    struct Pool { RasterCoverage entries[8]; unsigned next = 0; };
+    static thread_local Pool pool;
+    if (keepSource) {
+        for (unsigned i = 1; i <= 8; ++i) {
+            const auto &entry = pool.entries[(pool.next - i) & 7];
+            if (matchesSource(entry)) {
+                entry.replay(blend, data, 0, 0);
+                return;
+            }
+        }
+    }
+    if (keepSource && !aa && !legacy && !preserveBatches && blend != qt_span_clip
+        && !path.hasWindingFill()) {
+        auto &last = pool.entries[(pool.next - 1) & 7];
+        if (updateParity(d, path, last, state)) {
+            if (!last.spans.isEmpty())
+                last.replay(blend, data, 0, 0);
+            return;
+        }
+    }
+    auto *o = d->outlineMapper->convertPath(path);
+    if (!o || !blend)
+        return;
+    if (o->n_points < 4 || o->n_points > 65536 || o->n_contours < 1) {
+        d->rasterize(o, blend, data, nullptr);
+        return;
+    }
+    if (affineCurve && o->n_points <= 128) {
+        RasterRecorder recorder{blend, data, {}, false, nullptr};
+        d->rasterize(o, RasterRecorder::record, &recorder, nullptr);
+        if (!recorder.overflow && !recorder.spans.isEmpty() && recorder.spans.capacity() <= 1024) {
+            const int bytes = recorder.spans.capacity() * sizeof(QSpan) + sizeof(RasterCoverage) + 192
+                    + count * (2 * sizeof(qreal) + sizeof(*path.elements()));
+            auto *entry = curves.allocate(key, bytes);
+            entry->flags = options;
+            entry->deviceBounds = bounds;
+            entry->matrix = state->matrix;
+            entry->pathHints = path.hints();
+            entry->vertices = QVector<qreal>(path.points(), path.points() + 2 * count);
+            entry->elements = QVector<QPainterPath::ElementType>(path.elements(), path.elements() + count);
+            entry->spans.swap(recorder.spans);
+        }
+        return;
+    }
+    // Rotated instances normally land on distinct subpixel phases. Keep
+    // an exact source hit, but skip recording one-use coverage masks.
+    if (aa && o->n_points < 128 && state->matrix.type() >= QTransform::TxRotate
+        && state->matrix.isAffine() && (state->matrix.dx() != std::floor(state->matrix.dx())
+                                     || state->matrix.dy() != std::floor(state->matrix.dy()))) {
+        struct DirectSpans {
+            ProcessSpans blend;
+            void *data;
+
+            static void draw(int n, const QSpan *spans, void *context)
+            {
+                const auto *out = static_cast<DirectSpans *>(context);
+                if (!paintSolidRuns(false, spans, n, out->blend, out->data, 0, 0))
+                    out->blend(n, spans, out->data);
+            }
+        } out = { blend, data };
+        d->rasterize(o, DirectSpans::draw, &out, nullptr);
+        return;
+    }
+    const int x = int(o->points[0].x / 64);
+    const int y = int(o->points[0].y / 64);
+    const int mode = o->flags | options;
+    bool inside = true;
+    const int l = bounds.x() * 64, t = bounds.y() * 64;
+    const int r = (bounds.right()+1) * 64, b = (bounds.bottom()+1) * 64;
+    for (int i = 0; i < o->n_points; ++i) {
+        const auto &p = o->points[i];
+        if (p.x < l || p.y < t || p.x >= r || p.y >= b) {
+            inside = false;
+            break;
+        }
+    }
+
+    for (unsigned i = 1; i <= 8; ++i) {
+        const auto &entry = pool.entries[(pool.next - i) & 7];
+        if ((inside ? entry.clippedBounds.isNull()
+                    : (entry.x == x && entry.y == y && entry.clippedBounds == bounds))
+            && entry.matches(*o, mode, x - entry.x, y - entry.y)) {
+            entry.replay(blend, data, x - entry.x, y - entry.y);
+            return;
+        }
+    }
+    RasterCoverage entry;
+    if (keepSource) {
+        entry.vertices = QVector<qreal>(path.points(), path.points() + 2 * count);
+        entry.elements = QVector<QPainterPath::ElementType>(path.elements(), path.elements() + count);
+        entry.matrix = state->matrix;
+        entry.deviceBounds = bounds;
+        entry.pathHints = path.hints();
+    }
+    entry.points.resize(o->n_points);
+    memcpy(entry.points.data(), o->points, o->n_points * sizeof(QT_FT_Vector));
+    entry.contours.resize(o->n_contours);
+    memcpy(entry.contours.data(), o->contours, o->n_contours * sizeof(int));
+    entry.tags = QByteArray(o->tags, o->n_points);
+    entry.x = x;
+    entry.y = y;
+    entry.flags = mode;
+    entry.opaque = !aa;
+    if (!inside)
+        entry.clippedBounds = bounds;
+    RasterRecorder recorder{blend, data, {}, false, preserveBatches ? &entry.batchSizes : nullptr};
+    auto visible = d->outlineMapper->controlPointRect.toAlignedRect().intersected(bounds);
+    recorder.opaque = !aa && !preserveBatches;
+    const bool split = canSplit && o->n_points >= 32 && visible.height() >= 96
+                    && visible.width() <= 4096 && qint64(visible.width()) * visible.height() >= 65536;
+    QVector<QSpan> previous;
+    bool patch = false;
+    if (split) {
+        entry.deviceBounds = bounds;
+        for (unsigned i = 1; i <= 2 && o->n_points <= 8192; ++i) {
+            const auto &prior = pool.entries[(pool.next - i) & 7];
+            QRect dirty = visible;
+            if (changedArea(prior, entry, &dirty, &patch)) {
+                visible = dirty;
+                previous = prior.spans;
+                break;
+            }
+        }
+    }
+    if (split && rasterBands(o, visible, entry.spans, patch ? QVector<QSpan>() : previous, patch)) {
+        if (patch)
+            replaceCoverage(visible, previous, entry.spans);
+        if (entry.spans.isEmpty())
+            return;
+        entry.replay(blend, data, 0, 0);
+        recorder.spans.swap(entry.spans);
+    } else {
+        if (bounds != d->deviceRect) {
+            // The fallback rasterizer clips to the device, not the painter.
+            // Its spans may only be replayed with the full device bounds.
+            entry.deviceBounds = d->deviceRect;
+            entry.clippedBounds = d->deviceRect;
+        }
+        if (!aa && o->n_points >= 256)
+            recorder.spans.reserve(qMin(16384, o->n_points * 3));
+        d->rasterize(o, RasterRecorder::record, static_cast<void *>(&recorder), nullptr);
+    }
+    if (!recorder.overflow && !recorder.spans.isEmpty() && recorder.spans.size() <= 4 * 49152) {
+        entry.spans.swap(recorder.spans);
+        pool.entries[pool.next++ & 7] = std::move(entry);
+        // Evict large entries before the per-thread working set exceeds 3 MiB.
+        qsizetype bytes = 0;
+        for (unsigned i = 1; i <= 8; ++i) {
+            auto &item = pool.entries[(pool.next - i) & 7];
+            bytes += item.points.capacity() * sizeof(QT_FT_Vector) + item.spans.capacity() * sizeof(QSpan)
+                   + (item.contours.capacity() + item.batchSizes.capacity()) * sizeof(int) + item.tags.capacity()
+                   + item.vertices.capacity() * sizeof(qreal) + item.elements.capacity() * sizeof(QPainterPath::ElementType);
+            if (bytes > 3 * 1024 * 1024)
+                item = RasterCoverage();
+        }
+    }
+}
+} // namespace
 
 enum LineDrawMode {
     LineDrawClipped,
@@ -948,6 +1856,116 @@ void QRasterPaintEngine::clipEnabledChanged()
     }
 }
 
+#if QT_CONFIG(thread)
+// Isolate synchronous raster work from application tasks that may be
+// waiting on the GUI thread. Never queue jobs when the pool is busy.
+class RasterThreadPool : public QThreadPool
+{
+public:
+    RasterThreadPool();
+};
+Q_GLOBAL_STATIC(RasterThreadPool, rasterThreadPool)
+
+RasterThreadPool::RasterThreadPool()
+{
+    setMaxThreadCount(qBound(1, maxThreadCount() - 1, 7));
+    // Drain idle workers before the system starts unloading platform DLLs.
+    qAddPostRoutine([] {
+        if (rasterThreadPool.exists())
+            rasterThreadPool()->waitForDone();
+    });
+}
+#endif
+
+template <typename Render>
+static void runRasterBatch(int count, const Render &render, int workerLimit)
+{
+#if QT_CONFIG(thread)
+    if (count >= 8 && QCoreApplication::instance() && !QCoreApplication::closingDown()) {
+        if (auto *pool = rasterThreadPool()) {
+            QSemaphore done;
+            int workers = 0;
+            const auto work = [render, &done] {
+                render();
+                done.release();
+            };
+            while (workers < workerLimit && pool->tryStart(work))
+                ++workers;
+            render();
+            done.acquire(workers);
+            return;
+        }
+    }
+#else
+    Q_UNUSED(count);
+    Q_UNUSED(workerLimit);
+#endif
+    render();
+}
+
+// Each worker owns complete scanlines. No painter state or clip may be
+// changed while these synchronous jobs are running.
+template <typename Render>
+static void rasterRows(int height, const Render &render)
+{
+    QAtomicInt next(0);
+    const int step = (height + 7) / 8;
+    runRasterBatch(8, [&] {
+        for (;;) {
+            const int y = next.fetchAndAddRelaxed(step);
+            if (y >= height)
+                break;
+            render(y, qMin(step, height - y));
+        }
+    });
+}
+
+static bool separateBuffers(const QRasterBuffer *dst, const uchar *src, qsizetype stride, int height)
+{
+    const quintptr a = quintptr(dst->buffer()), b = quintptr(src);
+    if (stride <= 0 || dst->bytesPerLine() <= 0)
+        return false;
+    return a <= b ? b - a >= quintptr(dst->bytesPerLine()) * dst->height()
+                  : a - b >= quintptr(stride) * height;
+}
+
+void qt_parallelTextureSpans(int count, const QSpan *spans, QSpanData *data, ProcessSpans render)
+{
+    const auto &tex = data->texture;
+    auto *dst = data->rasterBuffer;
+    const auto native = [](QImage::Format f) {
+        return f == QImage::Format_RGB32 || f == QImage::Format_ARGB32_Premultiplied;
+    };
+    if (native(tex.format) && native(dst->format)
+            && separateBuffers(dst, tex.imageData, tex.bytesPerLine, tex.height)) {
+        qint64 pixels = 0;
+        bool ordered = true;
+        for (int i = 0; i < count; ++i) {
+            pixels += spans[i].len;
+            if (i && spans[i].y < spans[i-1].y) {
+                ordered = false;
+                break;
+            }
+        }
+        if (ordered && pixels >= 98304 && spans[count-1].y - spans[0].y >= 32) {
+            // Do not split adjacent spans: fetchers share their sampling origin.
+            const auto boundary = [=](int i) {
+                while (i > 0 && i < count && spans[i].y == spans[i-1].y)
+                    ++i;
+                return i;
+            };
+            rasterRows(count, [=](int start, int length) {
+                const int first = boundary(start);
+                const int last = boundary(start + length);
+                if (last > first)
+                    render(last - first, spans + first, data);
+            });
+            return;
+        }
+    }
+    render(count, spans, data);
+}
+
 void QRasterPaintEnginePrivate::drawImage(const QPointF &pt,
                                           const QImage &img,
                                           SrcOverBlendFunc func,
@@ -1014,10 +2032,15 @@ void QRasterPaintEnginePrivate::drawImage(const QPointF &pt,
     // call the blend function...
     int dstSize = rasterBuffer->bytesPerPixel();
     qsizetype dstBPL = rasterBuffer->bytesPerLine();
-    func(rasterBuffer->buffer() + x * dstSize + y * dstBPL, dstBPL,
-         srcBits, srcBPL,
-         iw, ih,
-         alpha);
+    auto *dst = rasterBuffer->buffer() + x * dstSize + y * dstBPL;
+    if (dstSize == 4 && srcSize == 4 && qint64(iw) * ih >= (img.hasAlphaChannel() ? 192 : 512) * 1024 && ih >= 64
+        && separateBuffers(rasterBuffer.data(), img.constBits(), srcBPL, img.height())) {
+        rasterRows(ih, [=](int row, int n) {
+            func(dst + row * dstBPL, dstBPL, srcBits + row * srcBPL, srcBPL, iw, n, alpha);
+        });
+    } else {
+        func(dst, dstBPL, srcBits, srcBPL, iw, ih, alpha);
+    }
 }
 
 void QRasterPaintEnginePrivate::blitImage(const QPointF &pt,
@@ -1088,11 +2111,16 @@ void QRasterPaintEnginePrivate::blitImage(const QPointF &pt,
     uint *dst = reinterpret_cast<uint *>(rasterBuffer->buffer() + x * dstSize + y * dstBPL);
 
     const int len = iw * (qt_depthForFormat(rasterBuffer->format) >> 3);
-    for (int y = 0; y < ih; ++y) {
-        memcpy(dst, src, len);
-        dst = (quint32 *)(((uchar *) dst) + dstBPL);
-        src = (const quint32 *)(((const uchar *) src) + srcBPL);
-    }
+    const auto copy = [=](int first, int rows) {
+        for (int i = first; i < first + rows; ++i)
+            memcpy(reinterpret_cast<uchar *>(dst) + i * dstBPL,
+                   reinterpret_cast<const uchar *>(src) + i * srcBPL, len);
+    };
+    if (qint64(iw) * ih >= 512 * 1024 && ih >= 64 && dstSize == 4
+        && separateBuffers(rasterBuffer.data(), img.constBits(), srcBPL, img.height()))
+        rasterRows(ih, copy);
+    else
+        copy(0, ih);
 }
 
 
@@ -1268,7 +2296,7 @@ void QRasterPaintEngine::clip(const QVectorPath &path, Qt::ClipOperation op)
         newClip->initialize();
         ClipData clipData = { base, newClip, isectOp };
         ensureOutlineMapper();
-        d->rasterize(d->outlineMapper->convertPath(path), qt_span_clip, &clipData, nullptr);
+        rasterizeShape(d, path, qt_span_clip, &clipData, s);
 
         newClip->fixup();
 
@@ -1456,6 +2484,26 @@ void QRasterPaintEngine::fillPath(const QPainterPath &path, QSpanData *fillData)
     d->rasterize(d->outlineMapper->convertPath(path), blend, fillData, d->rasterBuffer.data());
 }
 
+#if defined(QT_COMPILER_SUPPORTS_AVX2)
+extern void qt_solidRectRows_avx2(uchar *, int, int, int, uint, int, int);
+#endif
+
+static inline void fillOpaqueRows(QRasterBuffer *rb, int x, int y, int width, int height, uint color)
+{
+#if defined(QT_COMPILER_SUPPORTS_AVX2)
+    if (width >= 48 && qCpuHasFeature(ArchHaswell)) {
+        // After a surface clear the last scanlines are more likely to still be hot.
+        const bool reverse = width >= 256 && height >= 128;
+        qt_solidRectRows_avx2(rb->scanLine(reverse ? y + height - 1 : y) + x * 4,
+                              reverse ? -rb->bytesPerLine() : rb->bytesPerLine(),
+                              width, height, color, 0, 0);
+        return;
+    }
+#endif
+    for (int row = y; row < y + height; ++row)
+        fillRun(reinterpret_cast<uint *>(rb->scanLine(row)) + x, color, width);
+}
+
 static void fillRect_normalized(const QRect &r, QSpanData *data,
                                 QRasterPaintEnginePrivate *pe)
 {
@@ -1488,6 +2536,52 @@ static void fillRect_normalized(const QRect &r, QSpanData *data,
     const int width = x2 - x1;
     const int height = y2 - y1;
 
+    // A region already stores disjoint rectangles. For a solid overwrite
+    // there is no need to expand it into one clip span per scanline.
+    if (!rectClipped && data->clip->hasRegionClip && data->fillRect && pe
+        && data->type == QSpanData::Solid
+        && (data->rasterBuffer->compositionMode == QPainter::CompositionMode_Source
+            || (data->rasterBuffer->compositionMode == QPainter::CompositionMode_SourceOver
+                && data->solidColor.isOpaque()))) {
+        auto *rb = data->rasterBuffer;
+        const bool direct = rb->format == QImage::Format_ARGB32_Premultiplied
+                         || (rb->format == QImage::Format_RGB32 && data->solidColor.isOpaque());
+        const uint color = data->solidColor.toArgb32();
+        const QRect bounds(x1, y1, width, height);
+        const QRegion &region = data->clip->clipRegion;
+        if (direct && region.rectCount() >= 4 && bounds.contains(region.boundingRect())) {
+            // A region consists of disjoint horizontal bands. Visit narrow
+            // rectangles in scanline order to avoid cycling between rows
+            // at equal cache offsets on every new column.
+            for (auto it = region.begin(); it != region.end();) {
+                auto first = it++;
+                while (it != region.end() && it->top() == first->top() && it->bottom() == first->bottom())
+                    ++it;
+                if (it - first < 4) {
+                    for (auto tile = first; tile != it; ++tile)
+                        fillOpaqueRows(rb, tile->x(), tile->y(), tile->width(), tile->height(), color);
+                } else {
+                    for (int y = first->top(); y <= first->bottom(); ++y) {
+                        auto *dst = reinterpret_cast<uint *>(rb->scanLine(y));
+                        for (auto tile = first; tile != it; ++tile)
+                            fillRun(dst + tile->x(), color, tile->width());
+                    }
+                }
+            }
+            return;
+        }
+        for (const QRect &part : region) {
+            const QRect tile = part.intersected(bounds);
+            if (tile.isEmpty())
+                continue;
+            if (direct && tile.width() <= 128)
+                fillOpaqueRows(rb, tile.x(), tile.y(), tile.width(), tile.height(), color);
+            else
+                data->fillRect(rb, tile.x(), tile.y(), tile.width(), tile.height(), data->solidColor);
+        }
+        return;
+    }
+
     bool isUnclipped = rectClipped
                        || (pe && pe->isUnclipped_normalized(QRect(x1, y1, width, height)));
 
@@ -1498,32 +2592,47 @@ static void fillRect_normalized(const QRect &r, QSpanData *data,
                                || (mode == QPainter::CompositionMode_SourceOver
                                    && data->solidColor.isOpaque())))
         {
-            data->fillRect(data->rasterBuffer, x1, y1, width, height, data->solidColor);
+            if (qint64(width) * height >= 1024 * 1024 && height >= 64
+                && data->rasterBuffer->format == QImage::Format_ARGB32_Premultiplied) {
+                rasterRows(height, [=](int row, int n) {
+                    data->fillRect(data->rasterBuffer, x1, y1 + row, width, n, data->solidColor);
+                });
+            } else {
+                data->fillRect(data->rasterBuffer, x1, y1, width, height, data->solidColor);
+            }
             return;
         }
     }
 
     ProcessSpans blend = isUnclipped ? data->unclipped_blend : data->blend;
 
-    const int nspans = 256;
-    QT_FT_Span spans[nspans];
+    const auto render = [=](int first, int rows) {
+        const int nspans = 256;
+        QT_FT_Span spans[nspans];
 
-    Q_ASSERT(data->blend);
-    int y = y1;
-    while (y < y2) {
-        int n = qMin(nspans, y2 - y);
-        int i = 0;
-        while (i < n) {
-            spans[i].x = x1;
-            spans[i].len = width;
-            spans[i].y = y + i;
-            spans[i].coverage = 255;
-            ++i;
+        Q_ASSERT(data->blend);
+        int y = y1 + first;
+        const int bottom = y + rows;
+        while (y < bottom) {
+            int n = qMin(nspans, bottom - y);
+            int i = 0;
+            while (i < n) {
+                spans[i].x = x1;
+                spans[i].len = width;
+                spans[i].y = y + i;
+                spans[i].coverage = 255;
+                ++i;
+            }
+
+            blend(n, spans, data);
+            y += n;
         }
-
-        blend(n, spans, data);
-        y += n;
-    }
+    };
+    if (isUnclipped && data->type == QSpanData::Solid && qint64(width) * height >= 512 * 1024
+        && height >= 64 && data->rasterBuffer->format == QImage::Format_ARGB32_Premultiplied)
+        rasterRows(height, render);
+    else
+        render(0, height);
 }
 
 /*!
@@ -1581,6 +2690,173 @@ void QRasterPaintEngine::drawRects(const QRect *rects, int rectCount)
     }
 }
 
+extern CompositionFunctionSolid qt_functionForModeSolid_C[];
+// A filled axis-aligned rectangle has just four fractional edges. Keep
+// the interior on the native fill path and blend each corner only once.
+static bool fillSolidRect(const QRectF &rect, const QRasterPaintEngineState *s,
+                          QRasterPaintEnginePrivate *d)
+{
+    const auto *clip = d->clip();
+    if (s->matrix.type() > QTransform::TxScale
+        || (s->matrix.type() == QTransform::TxScale
+            && (s->flags.antialiased || s->matrix.m11() != s->matrix.m22() || s->matrix.m11() <= 0))
+        || s->brush.style() != Qt::SolidPattern
+        || s->intOpacity != 256 || s->brush.color().alphaF() != 1 || s->flags.legacy_rounding
+        || (s->composition_mode != QPainter::CompositionMode_SourceOver
+            && s->composition_mode != QPainter::CompositionMode_Source)
+        || (clip && !clip->hasRectClip))
+        return false;
+    auto *rb = d->rasterBuffer.data();
+    if (rb->format != QImage::Format_ARGB32_Premultiplied && rb->format != QImage::Format_RGB32)
+        return false;
+    const QRect bounds = clip ? clip->clipRect : d->deviceRect;
+    const QRectF area = s->matrix.mapRect(rect).intersected(QRectF(bounds));
+    if (area.isEmpty())
+        return true;
+    const uint color = s->brush.color().rgba();
+    if (!s->flags.antialiased) {
+        const int x = qRound(area.left()), y = qRound(area.top());
+        const int width = qRound(area.right()) - x;
+        const int bottom = qRound(area.bottom());
+        if (width > 0 && bottom > y)
+            fillOpaqueRows(rb, x, y, width, bottom - y, color);
+        return true;
+    }
+    const int left = qCeil(area.left()), right = qFloor(area.right());
+    const int top = qCeil(area.top()), bottom = qFloor(area.bottom());
+    if (right <= left || bottom <= top)
+        return false;
+    const int l = qRound((left - area.left()) * 255);
+    const int r = qRound((area.right() - right) * 255);
+    const auto edge = [=](uint &dst, int weight) {
+        dst = BYTE_MUL(color, weight) + BYTE_MUL(dst, 255 - weight);
+    };
+#if defined(QT_COMPILER_SUPPORTS_AVX2)
+    if (right - left >= 8 && qCpuHasFeature(ArchHaswell)) {
+        qt_solidRectRows_avx2(rb->scanLine(top) + left * 4, rb->bytesPerLine(),
+                              right - left, bottom - top, color, l, r);
+    } else
+#endif
+    {
+        const uint leftInk = BYTE_MUL(color, l), rightInk = BYTE_MUL(color, r);
+        for (int y = top; y < bottom; ++y) {
+            uint *line = reinterpret_cast<uint *>(rb->scanLine(y));
+            if (l)
+                line[left - 1] = leftInk + BYTE_MUL(line[left - 1], 255 - l);
+            fillRun(line + left, color, right - left);
+            if (r)
+                line[right] = rightInk + BYTE_MUL(line[right], 255 - r);
+        }
+    }
+    const auto horizontal = [&](int y, int weight) {
+        if (!weight)
+            return;
+        uint *line = reinterpret_cast<uint *>(rb->scanLine(y));
+        if (l)
+            edge(line[left - 1], qt_div_255(l * weight));
+        qt_functionForModeSolid_C[QPainter::CompositionMode_Source](line + left, right - left, color, weight);
+        if (r)
+            edge(line[right], qt_div_255(r * weight));
+    };
+    horizontal(top - 1, qRound((top - area.top()) * 255));
+    horizontal(bottom, qRound((area.bottom() - bottom) * 255));
+    return true;
+}
+
+// A thin, axis-aligned round-join frame has four straight strips and
+// four small corners. Blend the difference of the outer and inner boxes
+// once per pixel, including where the two strips meet.
+static bool drawRoundFrame(const QRectF &rect, QRasterPaintEngineState *s, QRasterPaintEnginePrivate *d)
+{
+    const QPen &pen = s->lastPen;
+    const auto *clip = s->penData.clip;
+    auto *rb = d->rasterBuffer.data();
+    if (!s->flags.antialiased || s->flags.legacy_rounding || s->matrix.type() > QTransform::TxScale
+        || s->matrix.m11() != s->matrix.m22() || pen.isCosmetic()
+        || pen.style() != Qt::SolidLine || pen.joinStyle() != Qt::RoundJoin
+        || s->penData.type != QSpanData::Solid || !s->penData.solidColor.isOpaque()
+        || s->composition_mode != QPainter::CompositionMode_SourceOver
+        || (clip && !clip->hasRectClip)
+        || (rb->format != QImage::Format_ARGB32_Premultiplied && rb->format != QImage::Format_RGB32))
+        return false;
+
+    const qreal width = pen.widthF() * s->matrix.m11();
+    if (!(width > 1 && width <= 2 && rect.isValid()))
+        return false;
+    const qreal radius = width * qreal(0.5);
+    const QRectF box = s->matrix.mapRect(rect);
+    const QRect bounds = clip ? clip->clipRect : d->deviceRect;
+    if (!(box.width() >= 4 && box.height() >= 4
+          && box.left() >= bounds.left() - 1 && box.right() <= bounds.right() + 2
+          && box.top() >= bounds.top() - 1 && box.bottom() <= bounds.bottom() + 2))
+        return false;
+
+    // Match analytic AA's quarter-pixel Y grid only when both sides
+    // move together. Never quantize the stroke width.
+    const auto alignY = [=](qreal y) {
+        if (width * 4 != qFloor(width * 4))
+            return y;
+        return qFloor((y - radius) * 4 + qreal(0.5)) * qreal(0.25) + radius;
+    };
+    const qreal l = box.left(), r = box.right(), t = alignY(box.top()), b = alignY(box.bottom());
+    const int x0 = qMax(bounds.left(), qFloor(l - radius));
+    const int x1 = qCeil(l + radius), x2 = qFloor(r - radius);
+    const int x3 = qMin(bounds.right() + 1, qCeil(r + radius));
+    const int y0 = qMax(bounds.top(), qFloor(t - radius));
+    const int y1 = qCeil(t + radius), y2 = qFloor(b - radius);
+    const int y3 = qMin(bounds.bottom() + 1, qCeil(b + radius));
+    if (x0 > x1 || x2 > x3 || y0 > y1 || y2 > y3)
+        return false;
+
+    const uint ink = s->penData.solidColor.toArgb32();
+    const auto unit = [](qreal v) { return qBound(qreal(0), v, qreal(1)); };
+    const auto weight = [&](qreal v) { return qRound(unit(v) * 255); };
+    const auto column = [&](int x, qreal dx) {
+        const int a = weight(unit(dx + radius) - unit(dx - radius));
+        const uint src = BYTE_MUL(ink, a);
+        for (int y = y1; y < y2; ++y) {
+            uint &dst = reinterpret_cast<uint *>(rb->scanLine(y))[x];
+            dst = src + BYTE_MUL(dst, 255 - a);
+        }
+    };
+    for (int x = x0; x < x1; ++x)
+        column(x, x + 1 - l);
+    for (int x = x2; x < x3; ++x)
+        column(x, r - x);
+    const auto row = [&](int y, qreal dy) {
+        uint *line = reinterpret_cast<uint *>(rb->scanLine(y));
+        const qreal outer = unit(dy + radius), inner = unit(dy - radius);
+        if (x2 > x1)
+            qt_functionForModeSolid_C[QPainter::CompositionMode_Source](line + x1, x2 - x1,
+                                                                        ink, weight(outer - inner));
+        const auto corner = [&](int x, qreal dx) {
+            qreal area = unit(dx + radius) * outer - unit(dx - radius) * inner;
+            // Integrate the circular cutout only in the outer quadrant,
+            // which is at most one pixel wide and high.
+            const qreal start = qMax(qreal(0), -dx);
+            const qreal end = qMin(radius, 1 - dx);
+            if (start < end && dy < 1) {
+                const qreal step = (end - start) / 4;
+                for (int i = 0; i < 4; ++i) {
+                    const qreal u = start + (i + qreal(0.5)) * step;
+                    area -= step * (outer - unit(dy + qSqrt(qMax(qreal(0), radius * radius - u * u))));
+                }
+            }
+            const int a = weight(area);
+            line[x] = INTERPOLATE_PIXEL_255(ink, a, line[x], 255 - a);
+        };
+        for (int x = x0; x < x1; ++x)
+            corner(x, x + 1 - l);
+        for (int x = x2; x < x3; ++x)
+            corner(x, r - x);
+    };
+    for (int y = y0; y < y1; ++y)
+        row(y, y + 1 - t);
+    for (int y = y2; y < y3; ++y)
+        row(y, b - y);
+    return true;
+}
+
 /*!
     \reimp
 */
@@ -1591,10 +2867,17 @@ void QRasterPaintEngine::drawRects(const QRectF *rects, int rectCount)
 #endif
 #ifdef QT_FAST_SPANS
     Q_D(QRasterPaintEngine);
-    ensureRasterState();
     QRasterPaintEngineState *s = state();
-
-
+    if (s->pen.style() == Qt::NoPen) {
+        // Preserve draw order if a subpixel rectangle needs the rasterizer.
+        while (rectCount > 0 && fillSolidRect(rects->normalized(), s, d)) {
+            ++rects;
+            --rectCount;
+        }
+        if (!rectCount)
+            return;
+    }
+    ensureRasterState();
     if (s->flags.tx_noshear) {
         ensureBrush();
         if (s->brushData.blend) {
@@ -1621,6 +2904,8 @@ void QRasterPaintEngine::drawRects(const QRectF *rects, int rectCount)
                 }
             } else {
                 for (int i = 0; i < rectCount; ++i) {
+                    if (!s->brushData.blend && drawRoundFrame(rects[i], s, d))
+                        continue;
                     path.set(rects[i]);
                     QPaintEngineEx::stroke(path, s->lastPen);
                 }
@@ -1634,6 +2919,65 @@ void QRasterPaintEngine::drawRects(const QRectF *rects, int rectCount)
 }
 
 
+// A Bezier stays inside its control hull. Only discard segments with all
+// controls beyond a common clip edge. Keep intermediate joins in one outline.
+static bool trimStroke(const QVectorPath &path, const QRectF &bounds,
+                       QVarLengthArray<qreal> &points,
+                       QVarLengthArray<QPainterPath::ElementType> &commands)
+{
+    const int end = path.elementCount() - 1;
+    const auto *types = path.elements();
+    const auto *p = path.points();
+    if (!types || types[0] != QPainterPath::MoveToElement)
+        return false;
+    const auto outside = [&](int i) {
+        const qreal x = p[2 * i], y = p[2 * i + 1];
+        return (x < bounds.left()) | ((x > bounds.right()) << 1)
+             | ((y < bounds.top()) << 2) | ((y > bounds.bottom()) << 3);
+    };
+    int previous = outside(0);
+    // Opening a closed outline is safe only when the seam and its
+    // replacement round caps are completely outside the expanded clip.
+    const bool closed = QPointF(p[0], p[1]) == QPointF(p[2 * end], p[2 * end + 1]);
+    if ((closed && !previous) || (path.hasImplicitClose() && !closed))
+        return false;
+    int begin = -1;
+    const auto append = [&](int last) {
+        const int n = last - begin + 1;
+        const int offset = commands.size();
+        commands.append(types + begin, n);
+        commands[offset] = QPainterPath::MoveToElement;
+        points.append(p + 2 * begin, n * 2);
+    };
+    for (int i = 0; i < end;) {
+        const int start = i;
+        int mask = previous;
+        if (types[i + 1] == QPainterPath::CurveToElement && i + 3 <= end) {
+            mask &= outside(i + 1) & outside(i + 2);
+            i += 3;
+        } else if (types[i + 1] == QPainterPath::LineToElement) {
+            ++i;
+        } else {
+            return false;
+        }
+        previous = outside(i);
+        if (mask & previous) {
+            if (begin >= 0) {
+                append(start);
+                begin = -1;
+            }
+        } else if (begin < 0) {
+            begin = start;
+        }
+    }
+    if (begin >= 0) {
+        if (commands.size() + end - begin + 1 > end - 15)
+            return false;
+        append(end);
+    }
+    return commands.size() <= end - 15;
+}
+
 /*!
     \internal
 */
@@ -1646,6 +2990,77 @@ void QRasterPaintEngine::stroke(const QVectorPath &path, const QPen &pen)
     if (!s->penData.blend)
         return;
 
+    // A zero-length round-capped line is a disk. The outline stroker
+    // drops coincident vertices, so split only batches containing such
+    // lines and composite each disk in submission order.
+    if (path.shape() == QVectorPath::LinesHint && pen.capStyle() == Qt::RoundCap
+            && pen.style() == Qt::SolidLine && !pen.isCosmetic()) {
+        const auto *p = path.points();
+        int first = 0;
+        const auto strokeRange = [&](int end) {
+            if (end > first) {
+                const QVectorPath part(p + 2 * first, end - first,
+                        path.elements() ? path.elements() + first : nullptr, QVectorPath::LinesHint);
+                QPaintEngineEx::stroke(part, pen);
+            }
+        };
+        for (int i = 0; i + 1 < path.elementCount(); i += 2) {
+            const auto *l = p + i * 2;
+            if (l[0] != l[2] || l[1] != l[3])
+                continue;
+            strokeRange(i);
+            const qreal radius = pen.widthF() * 0.5;
+            QPainterPath disk;
+            disk.addEllipse(QPointF(l[0], l[1]), radius, radius);
+            fill(qtVectorPathForPath(disk), pen.brush());
+            first = i + 2;
+        }
+        if (first) {
+            strokeRange(path.elementCount());
+            return;
+        }
+    }
+
+    if (s->penData.clip && s->matrix.type() <= QTransform::TxTranslate
+        && pen.joinStyle() == Qt::RoundJoin && pen.capStyle() == Qt::RoundCap) {
+        const qreal pad = qMax(qreal(1), pen.widthF());
+        const auto rect = path.controlPointRect().translated(s->matrix.dx(), s->matrix.dy());
+        const auto *clip = s->penData.clip;
+        const QRectF extent(clip->xmin, clip->ymin, clip->xmax - clip->xmin, clip->ymax - clip->ymin);
+        if (!rect.adjusted(-pad, -pad, pad, pad).intersects(extent))
+            return;
+        if (path.elementCount() >= 64 && !s->flags.fast_pen && !pen.isCosmetic()
+            && pen.style() == Qt::SolidLine && !extent.contains(rect)) {
+            // Leave room for offset curves, round caps and AA coverage.
+            const qreal margin = 4 * pad + 2;
+            const auto clipBounds = extent.translated(-s->matrix.dx(), -s->matrix.dy())
+                    .adjusted(-margin, -margin, margin, margin);
+            QVarLengthArray<qreal> points;
+            QVarLengthArray<QPainterPath::ElementType> commands;
+            if (trimStroke(path, clipBounds, points, commands)) {
+                if (!commands.isEmpty()) {
+                    const QVectorPath visible(points.constData(), commands.size(), commands.constData(),
+                                              path.shape() | QVectorPath::ExplicitOpen);
+                    QPaintEngineEx::stroke(visible, pen);
+                }
+                return;
+            }
+        }
+    }
+
+    if (s->flags.fast_pen && s->flags.antialiased && path.elementCount() >= 4
+        && path.elements() && (path.hints() & QVectorPath::CurvedShapeMask)
+        && pen.style() == Qt::SolidLine && !pen.isCosmetic() && pen.widthF() * s->txscale == 1) {
+        // Direct AA hairlines accumulate coverage at crossings. Use them
+        // for solid opaque round strokes only. Other styles need the full
+        // outline to preserve their join, cap and composition semantics.
+        if (pen.joinStyle() != Qt::RoundJoin || pen.capStyle() != Qt::RoundCap
+            || s->penData.type != QSpanData::Solid || !s->penData.solidColor.isOpaque()
+            || s->compositionMode() != QPainter::CompositionMode_SourceOver) {
+            QPaintEngineEx::stroke(path, pen);
+            return;
+        }
+    }
     if (s->flags.fast_pen) {
         QCosmeticStroker stroker(s, d->deviceRect, d->deviceRectUnclipped);
         stroker.setLegacyRoundingEnabled(s->flags.legacy_rounding);
@@ -1778,6 +3193,10 @@ void QRasterPaintEngine::fill(const QVectorPath &path, const QBrush &brush)
     if (!pathDeviceRect.intersects(QRectF(d->deviceRect)) || !pathDeviceRect.isValid())
         return;
 
+    const auto *clip = s->brushData.clip;
+    if (clip && clip->hasRectClip && !pathDeviceRect.intersects(QRectF(clip->clipRect)))
+        return;
+
     ProcessSpans blend = d->getBrushFunc(pathDeviceRect, &s->brushData);
 
         // ### Falcon
@@ -1794,7 +3213,7 @@ void QRasterPaintEngine::fill(const QVectorPath &path, const QBrush &brush)
 //         }
 
     ensureOutlineMapper();
-    d->rasterize(d->outlineMapper->convertPath(path), blend, &s->brushData, d->rasterBuffer.data());
+    rasterizeShape(d, path, blend, &s->brushData, s);
 }
 
 void QRasterPaintEngine::fillRect(const QRectF &r, QSpanData *data)
@@ -1802,6 +3221,35 @@ void QRasterPaintEngine::fillRect(const QRectF &r, QSpanData *data)
     Q_D(QRasterPaintEngine);
     QRasterPaintEngineState *s = state();
 
+    // When all fractional edges lie outside the rectangular clip, its
+    // interior needs no edge coverage calculation.
+    if (s->flags.antialiased && s->matrix.type() == QTransform::TxTranslate
+        && r.isValid() && data->clip && data->clip->hasRectClip && data->fillRect
+        && data->type == QSpanData::Solid && data->solidColor.isOpaque()
+        && (s->composition_mode == QPainter::CompositionMode_SourceOver
+            || s->composition_mode == QPainter::CompositionMode_Source)) {
+        const auto &clip = data->clip->clipRect;
+        if (!clip.isEmpty() && r.translated(s->matrix.dx(), s->matrix.dy()).contains(QRectF(clip))) {
+            auto *rb = data->rasterBuffer;
+            if (qint64(clip.width()) * clip.height() >= 1024 * 1024) {
+                fillRect_normalized(clip, data, d);
+                return;
+            }
+            if (rb->format == QImage::Format_ARGB32_Premultiplied || rb->format == QImage::Format_RGB32) {
+                fillOpaqueRows(rb, clip.x(), clip.y(), clip.width(), clip.height(),
+                               data->solidColor.toArgb32());
+                return;
+            }
+        }
+    }
+    if (s->flags.antialiased && s->matrix.type() == QTransform::TxNone
+            && r.isValid() && r.left() >= 0 && r.top() >= 0
+            && r.right() <= d->deviceRect.right() + 1 && r.bottom() <= d->deviceRect.bottom() + 1
+            && r.x() == int(r.x()) && r.y() == int(r.y())
+            && r.width() == int(r.width()) && r.height() == int(r.height())) {
+        fillRect_normalized(r.toRect(), data, d);
+        return;
+    }
     if (!s->flags.antialiased) {
         uint txop = s->matrix.type();
         if (txop == QTransform::TxNone) {
@@ -1824,7 +3272,38 @@ void QRasterPaintEngine::fillRect(const QRectF &r, QSpanData *data)
         if (!nr.isEmpty()) {
             const QPointF a = s->matrix.map((nr.topLeft() + nr.bottomLeft()) * 0.5f);
             const QPointF b = s->matrix.map((nr.topRight() + nr.bottomRight()) * 0.5f);
-            d->rasterizer->rasterizeLine(a, b, nr.height() / nr.width());
+            const qreal aspect = nr.height() / nr.width();
+            if (s->flags.antialiased && s->matrix.type() == QTransform::TxRotate
+                && data->type == QSpanData::Solid && data->unclipped_blend
+                && (!d->clip() || d->clip()->hasRectClip)) {
+                // Repeated rotated fills can reuse coverage with a different ink.
+                // Wait for a second hit before recording a moving rectangle.
+                struct RotatedFill {
+                    QRect clip;
+                    qreal geometry[5];
+                    RasterCoverage coverage;
+                };
+                static thread_local RotatedFill last{};
+                const QRect clip = d->clip() ? d->deviceRect.intersected(d->clip()->clipRect) : d->deviceRect;
+                const qreal geometry[] = { a.x(), a.y(), b.x(), b.y(), aspect };
+                if (last.clip != clip || memcmp(last.geometry, geometry, sizeof geometry)) {
+                    last.clip = clip;
+                    memcpy(last.geometry, geometry, sizeof geometry);
+                    last.coverage.spans.clear();
+                } else if (!last.coverage.spans.isEmpty()) {
+                    last.coverage.replay(data->unclipped_blend, data, 0, 0);
+                    return;
+                } else {
+                    RasterRecorder recorder{data->unclipped_blend, data, {}, false, nullptr};
+                    d->rasterizer->initialize(RasterRecorder::record, &recorder);
+                    d->rasterizer->rasterizeLine(a, b, aspect);
+                    d->rasterizer->initialize(data->blend, data);
+                    if (!recorder.overflow)
+                        last.coverage.spans.swap(recorder.spans);
+                    return;
+                }
+            }
+            d->rasterizer->rasterizeLine(a, b, aspect);
         }
         return;
     }
@@ -2434,11 +3913,24 @@ void QRasterPaintEngine::drawImage(const QRectF &r, const QImage &img, const QRe
                 }
                 SrcOverScaleFunc func = qScaleFunctions[d->rasterBuffer->format][img.format()];
                 if (func && (!clip || clip->hasRectClip)) {
-                    func(d->rasterBuffer->buffer(), d->rasterBuffer->bytesPerLine(),
-                         img.bits(), img.bytesPerLine(), img.height(),
-                         qt_mapRect_non_normalizing(r, s->matrix), sr,
-                         !clip ? d->deviceRect : clip->clipRect,
-                         s->intOpacity);
+                    const QRectF target = qt_mapRect_non_normalizing(r, s->matrix);
+                    const QRect bounds = !clip ? d->deviceRect : clip->clipRect;
+                    const auto scale = [&](const QRect &area) {
+                        func(d->rasterBuffer->buffer(), d->rasterBuffer->bytesPerLine(),
+                             img.constBits(), img.bytesPerLine(), img.height(), target, sr, area, s->intOpacity);
+                    };
+                    // Rebase only if the 16.16 vertical sampling step is exact.
+                    const qreal step = target.height() > 0 ? sr.height() * 65536 / target.height() : 0;
+                    if (step > 0 && step < INT_MAX && step == int(step)
+                        && target.top() == int(target.top()) && img.depth() == 32
+                        && bounds.height() >= 64 && qint64(bounds.width()) * bounds.height() >= 512 * 1024
+                        && separateBuffers(d->rasterBuffer.data(), img.constBits(), img.bytesPerLine(), img.height())) {
+                        rasterRows(bounds.height(), [&](int y, int n) {
+                            scale(QRect(bounds.x(), bounds.y() + y, bounds.width(), n));
+                        });
+                    } else {
+                        scale(bounds);
+                    }
                     return;
                 }
             }
@@ -2852,52 +4344,6 @@ void QRasterPaintEngine::alphaPenBlt(const void* src, int bpl, int depth, int rx
         blend(current, spans, &s->penData);
 }
 
-#if QT_CONFIG(thread)
-// Isolate synchronous raster work from application tasks that may be
-// waiting on the GUI thread. Never queue jobs when the pool is busy.
-class GlyphThreadPool : public QThreadPool
-{
-public:
-    GlyphThreadPool();
-};
-Q_GLOBAL_STATIC(GlyphThreadPool, glyphThreadPool)
-
-GlyphThreadPool::GlyphThreadPool()
-{
-    setMaxThreadCount(qBound(1, maxThreadCount() - 1, 3));
-    // Drain idle workers before the system starts unloading platform DLLs.
-    qAddPostRoutine([] {
-        if (glyphThreadPool.exists())
-            glyphThreadPool()->waitForDone();
-    });
-}
-#endif
-
-template <typename Render>
-static void runGlyphBatch(int count, const Render &render)
-{
-#if QT_CONFIG(thread)
-    if (count >= 8 && !QCoreApplication::closingDown()) {
-        if (auto *pool = glyphThreadPool()) {
-            QSemaphore done;
-            int workers = 0;
-            const auto work = [render, &done] {
-                render();
-                done.release();
-            };
-            while (workers < 3 && pool->tryStart(work))
-                ++workers;
-            render();
-            done.acquire(workers);
-            return;
-        }
-    }
-#else
-    Q_UNUSED(count);
-#endif
-    render();
-}
-
 #ifdef Q_OS_WIN
 // A32 caches normally ignore the pen. The raw cache is independent of
 // colour. Keep both legacy ink caches separate for older QPA plugins.
@@ -2971,95 +4417,312 @@ static void blitLcdMask(QRasterBuffer *buffer, const QImage &image, const QRect 
                    image, slice.translated(-topLeft), color);
 }
 
-// CPU counterpart of SkStrike's direct mask lookup. Keep the bearings and
-// pre-blended mask together, without an intermediate texture atlas.
+// Cache an entire DirectWrite analysis together. Every mask has its own
+// key and bearings, but only one allocation owns the packed pixels.
 struct WindowsGlyphCache : QFontEngineGlyphCache
 {
-    using QFontEngineGlyphCache::QFontEngineGlyphCache;
-    QCache<quint64, QImage> masks{3 * 1024 * 1024};
+    // A full CJK working set can exceed the small transformed-mask cache.
+    // Only the unscaled strike (translations share it) gets the larger
+    // ceiling. No memory is reserved until masks are actually inserted.
+    WindowsGlyphCache(const QTransform &matrix, qreal pixelSize)
+        : QFontEngineGlyphCache(QFontEngine::Format_A32, matrix),
+          pages((matrix.type() <= QTransform::TxTranslate && pixelSize <= 24 ? 8 : 3) * 1024 * 1024)
+    {}
+
+    struct Page;
+    struct Mask {
+        quint64 key;
+        Page *page;
+        QRect bounds;
+        int x;
+    };
+
+    struct StripIndex {
+        explicit StripIndex(QHash<quint64, Mask> &map) : aliases(map) {}
+        QHash<quint64, Mask> &aliases;
+        QVarLengthArray<quint64, QWindowsGlyphBatch::Count - 1> keys;
+        ~StripIndex()
+        {
+            for (quint64 key : keys)
+                aliases.remove(key);
+        }
+    };
+
+    // The first glyph is the LRU key. Only packed batches need aliases,
+    // so a standalone glyph still costs a single cache node.
+    struct Page {
+        QImage image;
+        Mask first;
+        QSharedPointer<StripIndex> index;
+    };
+
+    struct Job {
+        quint64 key;
+        QFixed phase;
+        QImage image;
+        QRect bounds;
+        int count = 1;
+    };
+
+    // Pages are destroyed before the non-owning index and hot entries.
+    const Mask *recent[256] = {};
+    QHash<quint64, Mask> aliases;
+    QRasterNodeCache<quint64, Page> pages;
+    const QWindowsGlyphBatch *batch = nullptr;
     bool parallel = false;
+    bool raw = false;
+    bool positioned = false;
+    bool subpixelY = false;
+
+    static uint slot(quint64 key)
+    {
+        return ((uint(key >> 32) ^ uint(key) ^ (uint(key) >> 25)) * 2654435769u) >> 24;
+    }
+
+    const Mask *find(quint64 key)
+    {
+        auto &entry = recent[slot(key)];
+        if (entry && entry->key == key)
+            return entry;
+        if (!aliases.isEmpty()) {
+            const auto it = aliases.constFind(key);
+            if (it != aliases.cend()) {
+                // Touching any slice promotes the owning strip in the LRU.
+                pages.object(it->page->first.key);
+                entry = &it.value();
+                return entry;
+            }
+        }
+        const Page *page = pages.object(key);
+        entry = page ? &page->first : nullptr;
+        return entry;
+    }
+
+    void insert(Job *jobs)
+    {
+        const int count = jobs->count;
+        if (jobs->image.sizeInBytes() > 256 * 1024)
+            return;
+        // Charge the pixels once, plus the image, LRU node and slice index.
+        const int cost = int(jobs->image.sizeInBytes()) + 240 + 80 * (count - 1);
+        if (pages.needsTrim(cost))
+            std::fill_n(recent, 256, nullptr);
+        auto *page = pages.allocate(jobs->key, cost);
+        page->image = std::move(jobs->image);
+        page->first = {jobs->key, page, jobs->bounds, 0};
+        recent[slot(jobs->key)] = &page->first;
+        if (count == 1)
+            return;
+        Q_ASSERT(count == QWindowsGlyphBatch::Count);
+        page->index = QSharedPointer<StripIndex>::create(aliases);
+        int x = jobs->bounds.width();
+        for (int j = 1; j < count; ++j) {
+            const auto key = jobs[j].key;
+            page->index->keys.append(key);
+            auto &mask = aliases[key];
+            mask = {key, page, jobs[j].bounds, x};
+            recent[slot(key)] = &mask;
+            x += mask.bounds.width();
+        }
+    }
 };
 
-static void drawLcdGlyphs(QRasterBuffer *buffer, const QClipData *clip, QFontEngine *engine,
-                          const QTransform &matrix, QRgb ink, QWindowsTextMask order,
-                          const glyph_t *glyphs, const QFixedPoint *positions, int count)
+static WindowsGlyphCache *windowsGlyphCache(QFontEngine *engine, const QTransform &matrix)
 {
     static const char context = 3;
     auto *strike = static_cast<WindowsGlyphCache *>(engine->glyphCache(
             &context, QFontEngine::Format_A32, matrix));
     if (!strike) {
-        strike = new WindowsGlyphCache(QFontEngine::Format_A32, matrix);
-        strike->parallel = engine->userData().toMap().value(QStringLiteral("parallelTextCoverage")).toBool();
+        strike = new WindowsGlyphCache(matrix, engine->fontDef.pixelSize);
+        // These capabilities are fixed when the backend creates the face.
+        const auto features = engine->userData().toMap();
+        strike->raw = features.value(QStringLiteral("rawTextCoverage")).toBool();
+        strike->subpixelY = features.value(QStringLiteral("subpixelYCoverage")).toBool();
+        strike->positioned = features.value(QStringLiteral("positionedTextCoverage")).toBool();
+        strike->batch = static_cast<const QWindowsGlyphBatch *>(
+                features.value(QWindowsGlyphBatch::key()).value<void *>());
+        strike->parallel = features.value(QStringLiteral("parallelTextCoverage")).toBool();
         engine->setGlyphCache(&context, strike);
     }
+    return strike;
+}
+
+static void drawLcdGlyphs(QRasterBuffer *buffer, const QClipData *clip, QFontEngine *engine,
+                          const QTransform &matrix, QRgb ink, QWindowsTextMask order,
+                          const glyph_t *glyphs, const QFixedPoint *positions, int count,
+                          WindowsGlyphCache *strike)
+{
     QRect visible(0, 0, buffer->width(), buffer->height());
     if (clip)
         visible &= clip->clipRect;
-    // The coverage curves use three bits per ink channel. The actual colour
-    // is applied at blit time. DirectWrite returns phases from 0 to 64.
-    const quint64 transfer = (order == QWindowsTextMask::Bgr ? 0x1000000 : 0) | (ink & 0xe0e0e0);
-    const auto maskKey = [transfer](glyph_t glyph, QFixed phase) {
-        return (quint64(glyph) << 32) | (quint64(phase.value()) << 25) | transfer;
+    // Large grayscale glyphs can be composited directly as premultiplied
+    // source images. Cache the complete ink colour only for those masks.
+    const auto blend = order == QWindowsTextMask::GrayOutline
+            ? qBlendFunctions[buffer->format][QImage::Format_ARGB32_Premultiplied] : nullptr;
+    const quint64 transfer = blend ? (ink & 0xffffff) : order == QWindowsTextMask::GrayOutline
+            ? (qGray(ink) & 0xe0) | 1 : (order == QWindowsTextMask::Bgr ? 0x1000000 : 0) | (ink & 0xe0e0e0);
+    // DirectWrite's quarter-pixel phases leave four low bits free. Use
+    // them for the vertical phase and the premultiplied format flag.
+    const bool vertical = matrix.type() == QTransform::TxRotate && strike->subpixelY;
+    const auto yPhase = [&](int i) { return (((positions[i].y.value() & 63) + 8) & 63) >> 4; };
+    const auto xPhase = [&](int i) {
+        return vertical ? QFixed::fromFixed(((positions[i].x.value() & 63) + 8) & 48)
+                        : engine->subPixelPositionForX(positions[i].x);
     };
-    const auto blit = [&](int i, const QImage &mask) {
-        if (mask.isNull())
+    const auto maskKey = [&](int i, QFixed phase) {
+        return (quint64(glyphs[i]) << 32) | (quint64(phase.value()) << 25) | transfer
+                | (vertical ? quint64(yPhase(i)) << 25 : 0) | (blend ? quint64(1) << 27 : 0);
+    };
+    const auto blit = [&](int i, const QImage &image, QRect bounds, int column) {
+        const QSize size = bounds.size();
+        const QPoint offset = bounds.topLeft();
+        if (size.isEmpty())
             return;
-        const QPoint pos(qFloor(positions[i].x), qRound(positions[i].y));
-        const QPoint start = pos + mask.offset();
-        const QRect slice = visible.intersected(QRect(start, mask.size()));
+        const auto origin = [](QFixed v) { return qFloor(v) + ((v.value() & 63) >= 56); };
+        const int x = vertical ? origin(positions[i].x) : qFloor(positions[i].x);
+        const int y = vertical ? origin(positions[i].y) : qRound(positions[i].y);
+        const QPoint start(x + offset.x(), y + offset.y());
+        const QRect rect(start, size);
+        if (blend) {
+            const auto slice = visible.intersected(rect);
+            if (!slice.isEmpty()) {
+                const auto *src = image.constScanLine(slice.y() - start.y()) + 4 * (slice.x() - start.x());
+                blend(buffer->scanLine(slice.y()) + slice.x() * 4, buffer->bytesPerLine(), src,
+                      image.bytesPerLine(), slice.width(), slice.height(), 256);
+            }
+            return;
+        }
+        if (visible.contains(rect)) {
+            qt_blitLcdMask(buffer->scanLine(start.y()) + start.x() * 4, buffer->bytesPerLine(),
+                           image, QRect(QPoint(column, 0), size), ink);
+            return;
+        }
+        const QRect slice = visible.intersected(rect);
         if (!slice.isEmpty())
-            blitLcdMask(buffer, mask, slice, start, ink);
+            blitLcdMask(buffer, image, slice, start - QPoint(column, 0), ink);
     };
     for (int i = 0; i < count;) {
-        const QFixed phase = engine->subPixelPositionForX(positions[i].x);
-        const quint64 key = maskKey(glyphs[i], phase);
-        if (const auto *mask = strike->masks.object(key)) {
-            blit(i++, *mask);
+        const QFixed phase = xPhase(i);
+        const quint64 key = maskKey(i, phase);
+        if (const auto *mask = strike->find(key)) {
+            blit(i++, mask->page->image, mask->bounds, mask->x);
             continue;
         }
 
         // Only a backend explicitly supporting concurrent raw masks can
         // participate. Keep all cache access and compositing on this thread.
-        struct Job { quint64 key; QFixed phase; QImage image; };
-        constexpr int batchSize = 32;
-        QVarLengthArray<Job, batchSize> jobs;
+        using Job = WindowsGlyphCache::Job;
+        QVarLengthArray<Job, 32> jobs;
         jobs.append({key, phase, {}});
 #if QT_CONFIG(thread)
-        // Creating workers for a single short label costs more than rasterizing it.
-        if (strike->parallel && count - i >= 8
-                && (glyphThreadPool.exists() || count > batchSize || strike->masks.size() >= batchSize)
-                && engine->fontDef.pixelSize * qMax(matrix.m11(), matrix.m22()) <= 96) {
-            while (jobs.size() < batchSize && i + jobs.size() < count) {
+        // The cost of a large mask amortizes worker wakeups even for
+        // short runs. Bound the number of pending images by device size.
+        const qreal extent = engine->fontDef.pixelSize * qMax(qAbs(matrix.m11()) + qAbs(matrix.m12()),
+                                                              qAbs(matrix.m21()) + qAbs(matrix.m22()));
+        if (strike->parallel && count - i >= 8 && extent <= 192
+                && (extent > 64 || rasterThreadPool.exists() || count > 32
+                    || strike->pages.size() + strike->aliases.size() >= 32)) {
+            const int limit = extent <= 32 ? 512 : extent <= 96 ? 32 : 8;
+            if (limit > 32 && count - i > 32)
+                jobs.reserve(qMin(limit, count - i));
+            // Check exact keys only on a possible collision in this batch.
+            quint64 seen[32] = {};
+            const auto remember = [&](quint64 id) {
+                const uint index = ((uint(id >> 32) ^ uint(id >> 25)) * 2654435769u) >> 21;
+                const auto bit = quint64(1) << (index & 63);
+                auto &word = seen[index >> 6];
+                const bool present = (word & bit) != 0;
+                word |= bit;
+                return present;
+            };
+            remember(key);
+            while (jobs.size() < limit && i + jobs.size() < count) {
                 const int n = i + jobs.size();
-                const QFixed x = engine->subPixelPositionForX(positions[n].x);
-                const quint64 id = maskKey(glyphs[n], x);
-                if (strike->masks.contains(id) || std::any_of(jobs.cbegin(), jobs.cend(),
-                        [id](const Job &job) { return id == job.key; }))
+                const QFixed x = xPhase(n);
+                const quint64 id = maskKey(n, x);
+                if (strike->pages.contains(id) || strike->aliases.contains(id)
+                        || (remember(id) && std::any_of(jobs.cbegin(), jobs.cend(),
+                        [id](const Job &job) { return id == job.key; })))
                     break;
                 jobs.append({id, x, {}});
             }
         }
 #endif
-        QAtomicInt next(0);
-        runGlyphBatch(jobs.size(), [&, matrix] {
-            QScopedValueRollback<const void *> raw(currentInkCache, &directInkCache);
-            for (;;) {
-                const int n = next.fetchAndAddRelaxed(1);
-                if (n >= jobs.size())
-                    break;
-                auto &job = jobs[n];
-                job.image = engine->alphaRGBMapForGlyph(glyphs[i + n], job.phase, matrix);
-                if (!job.image.isNull()) {
-                    job.image.reinterpretAsFormat(QImage::Format_ARGB32);
-                    auto *pixels = reinterpret_cast<QRgb *>(job.image.bits());
-                    qt_prepareLcdMask(pixels, pixels, job.image.width() * job.image.height(), ink, order, nullptr);
+        const auto prepare = [ink, order, blend](Job &job) {
+            if (!job.image.isNull()) {
+                job.image.reinterpretAsFormat(QImage::Format_ARGB32);
+                auto *pixels = reinterpret_cast<QRgb *>(job.image.bits());
+                const int length = job.image.width() * job.image.height();
+                qt_prepareLcdMask(pixels, pixels, length, ink, order, nullptr);
+                if (blend) {
+                    if (ink != 0xffffffff) {
+                        for (int i = 0; i < length; ++i)
+                            pixels[i] = BYTE_MUL(ink, qAlpha(pixels[i]));
+                    }
+                    job.image.reinterpretAsFormat(QImage::Format_ARGB32_Premultiplied);
                 }
             }
-        });
-        for (const auto &job : jobs) {
-            blit(i++, job.image);
-            if (job.image.sizeInBytes() <= 256 * 1024)
-                strike->masks.insert(job.key, new QImage(job.image), int(job.image.sizeInBytes()) + 192);
+        };
+        const auto rasterize = [&, matrix](int n) {
+            auto &job = jobs[n];
+            if (vertical) {
+                // Match the precision of the device strike matrix, keeping
+                // the actual glyph positions at their original precision.
+                const auto relax = [](qreal v) { return std::floor(v * 1024 + 0.5) / 1024; };
+                const QTransform transform(relax(matrix.m11()), relax(matrix.m12()),
+                                           relax(matrix.m21()), relax(matrix.m22()), 0, yPhase(i + n) * 0.25);
+                job.image = engine->alphaRGBMapForGlyph(glyphs[i + n], job.phase, transform);
+            } else {
+                job.image = engine->alphaRGBMapForGlyph(glyphs[i + n], job.phase, matrix);
+            }
+            prepare(job);
+            job.bounds = QRect(job.image.offset(), job.image.size());
+        };
+        if (jobs.size() < 8) {
+            QScopedValueRollback<const void *> raw(currentInkCache, &directInkCache);
+            for (int n = 0; n < jobs.size(); ++n)
+                rasterize(n);
+        } else {
+            QAtomicInt next(0);
+            const bool batched = strike->batch && jobs.size() >= 64
+                    && order != QWindowsTextMask::GrayOutline && matrix.type() <= QTransform::TxScale;
+            const int step = batched ? int(QWindowsGlyphBatch::Count) : 1;
+            int workers = jobs.size() >= 96 || (blend && engine->fontDef.pixelSize > 96) ? 7 : 3;
+            if (batched)
+                workers = qMin(workers, strike->batch->workerLimit);
+            runRasterBatch(jobs.size(), [&, rasterize, matrix] {
+                QScopedValueRollback<const void *> raw(currentInkCache, &directInkCache);
+                for (;;) {
+                    const int n = next.fetchAndAddRelaxed(step);
+                    if (n >= jobs.size())
+                        return;
+                    const int end = qMin(n + step, jobs.size());
+                    if (end - n == QWindowsGlyphBatch::Count) {
+                        QFixed phases[QWindowsGlyphBatch::Count];
+                        for (int j = n; j < end; ++j)
+                            phases[j - n] = jobs[j].phase;
+                        QWindowsGlyphBatch::Strip strip;
+                        if (strike->batch->render(engine, glyphs + i + n, phases, matrix, &strip,
+                                                  QWindowsGlyphBatch::convert, ink, order == QWindowsTextMask::Bgr)) {
+                            jobs[n].image = std::move(strip.image);
+                            jobs[n].count = QWindowsGlyphBatch::Count;
+                            for (int j = n; j < end; ++j)
+                                jobs[j].bounds = strip.bounds[j - n];
+                            continue;
+                        }
+                    }
+                    for (int j = n; j < end; ++j)
+                        rasterize(j);
+                }
+            }, workers);
+        }
+        for (int n = 0; n < jobs.size(); n += jobs[n].count) {
+            int x = 0;
+            for (int j = n; j < n + jobs[n].count; ++j) {
+                blit(i++, jobs[n].image, jobs[j].bounds, x);
+                x += jobs[j].bounds.width();
+            }
+            strike->insert(&jobs[n]);
         }
     }
 }
@@ -3073,9 +4736,9 @@ struct OutlineFontId : QFontEngineGlyphCache
     OutlineFontId() : QFontEngineGlyphCache(QFontEngine::Format_A8, QTransform())
     {
         static QAtomicInteger<quint64> next(0);
-        id = next.fetchAndAddRelaxed(1);
+        id = QSharedPointer<quint64>::create(next.fetchAndAddRelaxed(1));
     }
-    quint64 id;
+    QSharedPointer<quint64> id;
 };
 
 struct OutlineInk
@@ -3123,18 +4786,6 @@ struct OutlineMask
 
 static constexpr int outlineEntryLimit = 2 * 1024 * 1024;
 
-static quint64 outlineFontId(QFontEngine *engine)
-{
-    static char context;
-    auto *font = static_cast<OutlineFontId *>(engine->glyphCache(
-            &context, QFontEngine::Format_A8, QTransform()));
-    if (!font) {
-        font = new OutlineFontId;
-        engine->setGlyphCache(&context, font);
-    }
-    return font->id;
-}
-
 static QByteArray outlineMaskKey(const QPointF &pos, const QTextItemInt &item,
                                  const QTransform &matrix, const QPen &pen, quint64 fontId, QByteArray &slot)
 {
@@ -3170,6 +4821,67 @@ struct GlyphAreas
     QVector<uint> samples;
     QRectF shape;
 };
+
+// Font engines can be evicted by QFontCache between frames. Thread-local
+// masks keyed by a retired engine id can never be hit again. Reclaim those
+// entries on the painting thread, without retaining the engine or touching
+// another thread's cache from a font engine destructor.
+struct OutlineCaches
+{
+    QCache<QByteArray, GlyphAreas> areas{12 * 1024 * 1024};
+    QCache<QByteArray, OutlineMask> masks{16 * 1024 * 1024};
+    QHash<quint64, QWeakPointer<quint64>> fonts;
+
+    template<class T> void prune(QCache<QByteArray, T> &cache)
+    {
+        const auto keys = cache.keys();
+        for (const auto &key : keys) {
+            quint64 id;
+            memcpy(&id, key.constData(), sizeof(id));
+            if (!fonts.contains(id))
+                cache.remove(key);
+        }
+    }
+
+    void track(const QSharedPointer<quint64> &id)
+    {
+        if (fonts.contains(*id))
+            return;
+        bool removed = false;
+        for (auto it = fonts.begin(); it != fonts.end();) {
+            if (it.value().isNull()) {
+                it = fonts.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (removed) {
+            prune(areas);
+            prune(masks);
+        }
+        fonts.insert(*id, id.toWeakRef());
+    }
+};
+
+static OutlineCaches &outlineCaches()
+{
+    static thread_local OutlineCaches caches;
+    return caches;
+}
+
+static quint64 outlineFontId(QFontEngine *engine)
+{
+    static char context;
+    auto *font = static_cast<OutlineFontId *>(engine->glyphCache(
+            &context, QFontEngine::Format_A8, QTransform()));
+    if (!font) {
+        font = new OutlineFontId;
+        engine->setGlyphCache(&context, font);
+    }
+    outlineCaches().track(font->id);
+    return *font->id;
+}
 
 static void addGlyphAreas(const GlyphAreas &glyph, QPoint offset, uint *sum, const QSize &size)
 {
@@ -3287,7 +4999,7 @@ static void rasterizeOutlineBatch(OutlineGlyphJob *jobs, int count, const QPen &
             job.areas.samples = rasterizeGlyphAreas(mapper.outline(), job.areas.rect);
         }
     };
-    runGlyphBatch(count, render);
+    runRasterBatch(count, render);
 }
 
 // Resolve the face on the painting thread. Workers only consume paths.
@@ -3333,7 +5045,7 @@ static bool prepareOutlineGlyphs(OutlineRun &run, const QTransform &matrix, cons
     QVarLengthArray<QFixedPoint> positions;
     QVarLengthArray<glyph_t> glyphs;
     engine->getGlyphPositions(g, QTransform::fromTranslate(pos.x(), pos.y()), item.flags, glyphs, positions);
-    static thread_local QCache<QByteArray, GlyphAreas> cache(12 * 1024 * 1024);
+    auto &cache = outlineCaches().areas;
     const qreal header[] = { matrix.m11(), matrix.m22(), pen.widthF(), pen.miterLimit(),
                              qreal(pen.joinStyle()), qreal(pen.capStyle()) };
     QByteArray key;
@@ -3590,7 +5302,7 @@ bool QRasterPaintEngine::drawTextOutline(const QPointF &pos, const QTextItemInt 
     const auto blend = qBlendFunctions[buffer->format][QImage::Format_ARGB32_Premultiplied];
     if (ink.premultiplied() && !blend)
         return false;
-    static thread_local QCache<QByteArray, OutlineMask> cache(16 * 1024 * 1024);
+    auto &cache = outlineCaches().masks;
     // Integer device translations move a mask without changing its samples.
     const QPoint origin = qAbs(s->matrix.dx()) < 1e8 && qAbs(s->matrix.dy()) < 1e8
             ? QPoint(qFloor(s->matrix.dx()), qFloor(s->matrix.dy())) : QPoint();
@@ -3826,19 +5538,24 @@ bool QRasterPaintEngine::drawCachedGlyphs(int numGlyphs, const glyph_t *glyphs,
                     || d->rasterBuffer->format == QImage::Format_ARGB32_Premultiplied)) {
             const QRgb pen = s->penData.solidColor.toArgb32();
             static const QWindowsTextMask preferred = windowsTextMask();
-            const auto features = fontEngine->userData().toMap();
-            if (preferred != QWindowsTextMask::Default && s->penData.alphaRGBBlit
-                    && features.value(QStringLiteral("rawTextCoverage")).toBool()) {
+            const bool useMask = preferred != QWindowsTextMask::Default && s->penData.alphaRGBBlit;
+            const bool lcd = useMask && !(fontEngine->fontDef.styleStrategy & QFont::NoSubpixelAntialias)
+                    && s->matrix.type() <= QTransform::TxRotate && s->matrix.m11() > 0 && s->matrix.m22() > 0;
+            auto *strike = lcd ? windowsGlyphCache(fontEngine, s->matrix) : nullptr;
+            const bool raw = strike ? strike->raw
+                    : useMask && fontEngine->userData().toMap().value(QStringLiteral("rawTextCoverage")).toBool();
+            if (raw) {
                 cacheContext = &rawInkCache;
-                mask = (fontEngine->fontDef.styleStrategy & QFont::NoSubpixelAntialias)
-                        || s->matrix.type() > QTransform::TxScale || s->matrix.m11() <= 0
-                        || s->matrix.m22() <= 0
-                        ? QWindowsTextMask::Neutral : preferred;
+                mask = lcd ? preferred : QWindowsTextMask::Neutral;
+                const qreal size = fontEngine->fontDef.pixelSize;
+                if (lcd && mask != QWindowsTextMask::Neutral && size * size * qAbs(s->matrix.determinant()) > 48 * 48)
+                    mask = QWindowsTextMask::GrayOutline;
                 const QClipData *clip = d->clip();
-                if (mask != QWindowsTextMask::Neutral && (!clip || clip->hasRectClip)
-                        && s->penData.blend && features.value(QStringLiteral("positionedTextCoverage")).toBool()) {
+                if (strike && strike->positioned && (s->matrix.type() <= QTransform::TxScale || strike->subpixelY)
+                        && mask != QWindowsTextMask::Neutral
+                        && (!clip || clip->hasRectClip) && s->penData.blend) {
                     drawLcdGlyphs(d->rasterBuffer.data(), clip, fontEngine, s->matrix, pen, mask,
-                                  glyphs, positions, numGlyphs);
+                                  glyphs, positions, numGlyphs, strike);
                     return true;
                 }
             } else if (qMin(qMin(qRed(pen), qGreen(pen)), qBlue(pen)) >= 224)
@@ -4288,6 +6005,19 @@ void QRasterPaintEngine::drawLines(const QLineF *lines, int lineCount)
     ensurePen();
     if (!s->penData.blend)
         return;
+    // A geometric one-pixel stroke can cover two sample centres per
+    // column on a diagonal. Cosmetic lines keep their single-pixel rule.
+    if (s->flags.fast_pen && !s->flags.antialiased && !s->flags.legacy_rounding
+        && !s->lastPen.isCosmetic() && s->lastPen.widthF() == 1 && s->lastPen.capStyle() == Qt::FlatCap
+        && s->lastPen.style() == Qt::SolidLine && s->matrix.type() <= QTransform::TxTranslate) {
+        for (int i = 0; i < lineCount; ++i) {
+            const auto &l = lines[i];
+            const qreal pts[] = { l.x1(), l.y1(), l.x2(), l.y2() };
+            QVectorPath segment(pts, 2, nullptr, QVectorPath::LinesHint);
+            QPaintEngineEx::stroke(segment, s->lastPen);
+        }
+        return;
+    }
     if (s->flags.fast_pen) {
         QCosmeticStroker stroker(s, d->deviceRect, d->deviceRectUnclipped);
         stroker.setLegacyRoundingEnabled(s->flags.legacy_rounding);
@@ -4301,9 +6031,117 @@ void QRasterPaintEngine::drawLines(const QLineF *lines, int lineCount)
 }
 
 
+// For small axis-aligned arcs the offset of a cubic followed by another
+// flattening pass introduces visible errors on both sides of a thin border.
+// Construct tangent quadratics at 45 degree intervals instead. As in Skia's
+// analytic edge walker, snap y to quarter pixels, preserving the slope on
+// steep edges. Keep this quantization local to regular, closed borders.
+static bool drawArcBorder(QRasterPaintEngine *engine, const QRasterPaintEngineState *s,
+                          const QRectF &rect, qreal rx, qreal ry)
+{
+    if (!s->flags.antialiased || s->brush.style() != Qt::NoBrush
+        || s->pen.style() != Qt::SolidLine || s->pen.isCosmetic()
+        || s->pen.brush().style() != Qt::SolidPattern || !rect.isValid()
+        || s->matrix.type() > QTransform::TxScale || s->matrix.m11() <= 0
+        || s->matrix.m11() != s->matrix.m22())
+        return false;
+    const qreal scale = s->matrix.m11();
+    const qreal half = s->pen.widthF() * scale * 0.5;
+    const auto box = s->matrix.mapRect(rect);
+    rx = qMin(rx * scale, box.width() / 2);
+    ry = qMin(ry * scale, box.height() / 2);
+    const auto minRadius = qMin(rx, ry), large = qMax(rx, ry);
+    if (!(half >= 0.5 && box.left() > -QT_RASTER_COORD_LIMIT && box.top() > -QT_RASTER_COORD_LIMIT
+          && box.right() < QT_RASTER_COORD_LIMIT && box.bottom() < QT_RASTER_COORD_LIMIT
+          && minRadius - half >= 4 && large + half <= 48
+          && large <= 1.5 * minRadius && half * large * 2 < minRadius * minRadius))
+        return false;
+    if (s->clipEnabled) {
+        // A clip entirely inside the hollow center cannot touch a straight
+        // edge or a corner. Leave one device pixel for AA rounding.
+        const qreal dx = rx + half + 1, dy = ry + half + 1;
+        const QRectF interior = box.adjusted(dx, dy, -dx, -dy);
+        if (interior.isValid() && interior.contains(engine->clipBoundingRect()))
+            return true;
+    }
+    // Two contours, each with eight arcs and at most five points per arc.
+    constexpr int capacity = 2 * 8 * 5;
+    QPointF points[capacity];
+    QPainterPath::ElementType types[capacity];
+    int count = 0;
+    const auto add = [&](QPointF p) {
+        Q_ASSERT(count < capacity);
+        points[count] = (p - QPointF(s->matrix.dx(), s->matrix.dy())) / scale;
+        types[count++] = QPainterPath::LineToElement;
+    };
+    const auto snap = [](qreal y) -> qreal { return qFloor(y * 4 + 0.5) * 0.25; };
+    const auto quad = [&](QPointF a, QPointF b, QPointF c) {
+        const QPointF bend = a - b * 2 + c;
+        const auto x = qAbs(bend.x()), y = qAbs(bend.y());
+        const int steps = 2 * qMax(x, y) + qMin(x, y) >= 7.5 ? 4 : 2;
+        const qreal last = snap(c.y());
+        const QPointF slope = b - a;
+        a.setY(snap(a.y()));
+        QPointF prev = a;
+        add(a);
+        for (int i = 1; i < steps; ++i) {
+            const qreal t = qreal(i) / steps;
+            QPointF p = a + t * (2 * slope + t * bend);
+            const QPointF d = p - prev;
+            if (d.y() >= 2 && d.y() * 64 > qAbs(d.x())) {
+                const qreal yy = qMin(last, qreal(qFloor(p.y() + 0.5)));
+                p.rx() += (yy - p.y()) * d.x() / d.y();
+                p.setY(yy);
+            } else {
+                p.setY(qMin(last, snap(p.y())));
+            }
+            add(p);
+            prev = p;
+        }
+        add(QPointF(c.x(), last));
+    };
+    const qreal norm = qSqrt(rx * rx + ry * ry);
+    for (qreal offset : { half, -half }) {
+        const int begin = count;
+        const qreal x = rx + offset, y = ry + offset;
+        const qreal mx = rx * M_SQRT1_2 + offset * ry / norm;
+        const qreal my = ry * M_SQRT1_2 + offset * rx / norm;
+        const qreal cx = mx - (y - my) * rx / ry;
+        const qreal cy = my - (x - mx) * ry / rx;
+        for (int sign : { 1, -1 }) {
+            const int side = count;
+            const qreal u = sign > 0 ? box.right() - rx : box.left() + rx;
+            const qreal v = box.top() + ry, w = box.bottom() - ry;
+            const QPointF upper(u + sign * mx, v - my), lower(u + sign * mx, w + my);
+            quad({u, v - y}, {u + sign * cx, v - y}, upper);
+            quad(upper, {u + sign * x, v - cy}, {u + sign * x, v});
+            quad({u + sign * x, w}, {u + sign * x, w + cy}, lower);
+            quad(lower, {u + sign * cx, w + y}, {u, w + y});
+            if (sign < 0)
+                std::reverse(points + side, points + count);
+        }
+        types[begin] = QPainterPath::MoveToElement;
+    }
+    QVectorPath path(reinterpret_cast<const qreal *>(points), count, types,
+                     QVectorPath::PolygonHint | QVectorPath::OddEvenFill);
+    engine->fill(path, s->pen.brush());
+    return true;
+}
+
 /*!
     \reimp
 */
+void QRasterPaintEngine::drawRoundedRect(const QRectF &rect, qreal rx, qreal ry, Qt::SizeMode mode)
+{
+    const auto *s = state();
+    if (s->clipEnabled && s->matrix.type() == QTransform::TxNone && s->pen.style() == Qt::NoPen
+        && rect.isValid() && !clipBoundingRect().intersects(rect))
+        return;
+    if (mode == Qt::AbsoluteSize && drawArcBorder(this, s, rect, rx, ry))
+        return;
+    QPaintEngineEx::drawRoundedRect(rect, rx, ry, mode);
+}
+
 void QRasterPaintEngine::drawEllipse(const QRectF &rect)
 {
     Q_D(QRasterPaintEngine);
@@ -4330,6 +6168,8 @@ void QRasterPaintEngine::drawEllipse(const QRectF &rect)
             return;
         }
     }
+    if (drawArcBorder(this, s, rect, rect.width() / 2, rect.height() / 2))
+        return;
     QPaintEngineEx::drawEllipse(rect);
 }
 
@@ -4392,7 +6232,21 @@ bool QRasterPaintEngine::shouldDrawCachedGlyphs(QFontEngine *fontEngine, const Q
     if (!fontEngine->hasInternalCaching() && !fontEngine->supportsTransformation(m))
         return false;
 
+#ifdef Q_OS_WIN
+    // Positioned masks are independently bounded. Avoid converting large
+    // glyphs to outlines when both dimensions still fit in a small strike.
+    if (QPaintEngineEx::shouldDrawCachedGlyphs(fontEngine, m))
+        return true;
+    static const bool largeMasks = qgetenv("PIXPIN_QT_FONT_HINTING") == "vertical"
+            && qgetenv("PIXPIN_QT_FONT_GAMMA") == "auto" && qgetenv("PIXPIN_QT_FONT_EDGES") != "gray"
+            && !qEnvironmentVariableIsSet("QT_MAX_CACHED_GLYPH_SIZE");
+    return largeMasks && fontEngine->type() == QFontEngine::DirectWrite && m.type() <= QTransform::TxScale
+            && m.m11() > 0 && m.m22() > 0 && fontEngine->fontDef.pixelSize * qMax(m.m11(), m.m22()) <= 192
+            && (fontEngine->glyphFormat == QFontEngine::Format_A32 || fontEngine->glyphFormat == QFontEngine::Format_None)
+            && fontEngine->userData().toMap().value(QStringLiteral("positionedTextCoverage")).toBool();
+#else
     return QPaintEngineEx::shouldDrawCachedGlyphs(fontEngine, m);
+#endif
 }
 
 /*!
@@ -4636,6 +6490,8 @@ void QRasterPaintEnginePrivate::rasterize(QT_FT_Outline *outline,
     rasterParams.target = nullptr;
     rasterParams.source = outline;
     rasterParams.flags = QT_FT_RASTER_FLAG_CLIP;
+    if (outline->n_points >= 32)
+        rasterParams.flags |= QT_FT_RASTER_FLAG_DENSE;
 #ifdef Q_OS_WIN
     if (rasterBuffer->textOutlineMask)
         rasterParams.flags |= QT_FT_RASTER_FLAG_DENSE;

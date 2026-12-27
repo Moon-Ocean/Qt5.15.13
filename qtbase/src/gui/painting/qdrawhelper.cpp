@@ -58,6 +58,9 @@
 #include <qendian.h>
 #include <qloggingcategory.h>
 #include <qmath.h>
+#ifdef Q_OS_WIN
+#include "qwindowsglyphbatch_p.h"
+#endif
 
 QT_BEGIN_NAMESPACE
 
@@ -4252,6 +4255,33 @@ const QRgba64 * QT_FASTCALL qt_fetch_radial_gradient_rgb64(QRgba64 *buffer, cons
 }
 #endif
 
+// Reduce atan2 to one octant. Linear interpolation has absolute error
+// <= max|atan''(x)| / (8 * 1024^2) < 8e-8 radians on [0, 1]. Only
+// samples close to a colour-table boundary need the exact angle.
+struct ConicalAngles
+{
+    static constexpr int Steps = 1024;
+    double turns[Steps + 2];
+    ConicalAngles()
+    {
+        for (int i = 0; i <= Steps + 1; ++i)
+            turns[i] = std::atan(double(i) / Steps) * (M_1_PI / 2);
+    }
+
+    inline double angle(double x, double y) const
+    {
+        const double ax = qAbs(x), ay = qAbs(y);
+        const double u = qMin(ax, ay) / qMax(ax, ay) * Steps;
+        const int i = int(u);
+        double t = turns[i] + (turns[i + 1] - turns[i]) * (u - i);
+        if (ax < ay)
+            t = 0.25 - t;
+        if (x < 0)
+            t = 0.5 - t;
+        return std::copysign(t, y);
+    }
+};
+
 template <class GradientBase, typename BlendType>
 static inline const BlendType * QT_FASTCALL qt_fetch_conical_gradient_template(
         BlendType *buffer, const QSpanData *data,
@@ -4270,6 +4300,21 @@ static inline const BlendType * QT_FASTCALL qt_fetch_conical_gradient_template(
     if (affine) {
         rx -= data->gradient.conical.center.x;
         ry -= data->gradient.conical.center.y;
+        if (length >= 16 && sizeof(qreal) == sizeof(double) && data->m12 == 0
+                && qAbs(ry) >= 1e-100 && qAbs(ry) < 1e100 && qAbs(rx) < 1e100
+                && qAbs(data->m11) < 1e100 && qAbs(data->gradient.conical.angle) <= 2 * M_PI) {
+            static const ConicalAngles angles;
+            const double offset = 1 - data->gradient.conical.angle * inv2pi;
+            while (buffer < end) {
+                double t = offset - angles.angle(rx, ry);
+                const double index = t * (GRADIENT_STOPTABLE_SIZE - 1) + 0.5;
+                if (qAbs(index - std::floor(index) - 0.5) > 0.49998)
+                    t = 1 - (qAtan2(ry, rx) + data->gradient.conical.angle) * inv2pi;
+                *buffer++ = GradientBase::fetchSingle(data->gradient, qreal(t));
+                rx += data->m11;
+            }
+            return b;
+        }
         while (buffer < end) {
             qreal angle = qAtan2(ry, rx) + data->gradient.conical.angle;
 
@@ -4306,6 +4351,21 @@ static inline const BlendType * QT_FASTCALL qt_fetch_conical_gradient_template(
 static const uint * QT_FASTCALL qt_fetch_conical_gradient(uint *buffer, const Operator *, const QSpanData *data,
                                                           int y, int x, int length)
 {
+#if defined(QT_COMPILER_SUPPORTS_AVX2)
+    // Unit steps keep the lane origins exact. Leave projective, skewed
+    // and extreme transforms on the generic incremental path.
+    if (sizeof(qreal) == sizeof(double) && length >= 32 && data->m11 == 1 && !data->m12 && !data->m13 && !data->m23
+            && data->gradient.spread == QGradient::RepeatSpread && qCpuHasFeature(ArchHaswell)) {
+        const auto &g = data->gradient.conical;
+        const double rx = data->m21 * (y + 0.5) + data->dx + (x + 0.5) - g.center.x;
+        const double ry = data->m22 * (y + 0.5) + data->dy - g.center.y;
+        if (qAbs(rx) < 1e7 && qAbs(ry) >= 1e-6 && qAbs(ry) < 1e7 && qAbs(g.angle) <= 2 * M_PI) {
+            extern void qt_conical_avx2(uint *, const QGradientData &, double, double, int);
+            qt_conical_avx2(buffer, data->gradient, rx, ry, length);
+            return buffer;
+        }
+    }
+#endif
     return qt_fetch_conical_gradient_template<GradientBase32, uint>(buffer, data, y, x, length);
 }
 
@@ -4819,11 +4879,22 @@ public:
 };
 #endif
 
-static void blend_src_generic(int count, const QSpan *spans, void *userData)
+static void blend_src_rows(int count, const QSpan *spans, void *userData)
 {
     QSpanData *data = reinterpret_cast<QSpanData *>(userData);
     BlendSrcGeneric blend(data, getOperator(data, spans, count));
     handleSpans(count, spans, data, blend);
+}
+
+static void blend_src_generic(int count, const QSpan *spans, void *userData)
+{
+    auto *data = static_cast<QSpanData *>(userData);
+    if (count >= 32 && data->type == QSpanData::Texture) {
+        extern void qt_parallelTextureSpans(int, const QSpan *, QSpanData *, ProcessSpans);
+        qt_parallelTextureSpans(count, spans, data, blend_src_rows);
+    } else {
+        blend_src_rows(count, spans, data);
+    }
 }
 
 #if QT_CONFIG(raster_64bit)
@@ -5275,6 +5346,22 @@ static void blend_tiled_argb(int count, const QSpan *spans, void *userData)
             sy += image_height;
 
         const int coverage = (spans->coverage * data->texture.const_alpha) >> 8;
+        if (op.mode == QPainter::CompositionMode_Source && coverage == 255 && length > image_width) {
+            const auto *src = reinterpret_cast<const uint *>(data->texture.scanLine(sy));
+            auto *dst = reinterpret_cast<uint *>(data->rasterBuffer->scanLine(spans->y)) + x;
+            const int prefix = sx ? image_width - sx : 0;
+            if (prefix)
+                memcpy(dst, src + sx, prefix * sizeof(uint));
+            int pos = prefix;
+            while (pos <= length - image_width) {
+                memcpy(dst + pos, src, image_width * sizeof(uint));
+                pos += image_width;
+            }
+            if (pos < length)
+                memcpy(dst + pos, src, (length - pos) * sizeof(uint));
+            ++spans;
+            continue;
+        }
         while (length) {
             int l = qMin(image_width - sx, length);
             if (BufferSize < l)
@@ -6343,55 +6430,67 @@ static void qt_alphargbblit_generic(QRasterBuffer *rasterBuffer,
 class WindowsTextCoverage
 {
 public:
-    WindowsTextCoverage()
+    // Initialize only the levels used by this ink. Grayscale text needs
+    // one table even for subpixel rendering.
+    static const WindowsTextCoverage &lookup(int channel)
     {
-        constexpr qreal gamma = 2.2;
-        for (int level = 0; level < Levels; ++level) {
-            // Expand the 3-bit ink level to sRGB. The reference LCD
-            // mask quantizes corrected coverages to 5:6:5 before blending.
-            const qreal foreground = ((level << 5) | (level << 2) | (level >> 1)) / 255.0;
-            const qreal background = 1 - foreground;
-            const qreal linearPaper = toLinear(background);
-            const qreal linearInk = toLinear(foreground);
-            for (int i = 0; i < 256; ++i) {
-                const qreal alpha = i / 255.0;
-                const qreal weight = alpha + alpha * (1 - alpha) * linearPaper;
-                const qreal mixed = fromLinear(linearPaper + weight * (linearInk - linearPaper));
-                const int value = qBound(0, qRound(255 * (mixed - background)
-                                                  / (foreground - background)), 255);
-                redBlue[level][i] = uchar(((value >> 3) * 255 + 15) / 31);
-                green[level][i] = uchar(((value >> 2) * 255 + 31) / 63);
-            }
-            // Keep the legacy transfer for clients without raw masks.
-            // Opposite brightness estimates the background without reading back
-            // the target or tying the cached glyph to a particular theme.
-            const qreal ink = qreal(level) / (Levels - 1);
-            const qreal paper = 1.0 - ink;
-            const qreal lightInk = qPow(ink, gamma);
-            const qreal lightPaper = qPow(paper, gamma);
-            for (int i = 1; i < 255; ++i) {
-                const qreal alpha = qreal(i) / 255;
-                const qreal weight = alpha + alpha * (1.0 - alpha) * lightPaper;
-                const qreal mixed = lightPaper + weight * (lightInk - lightPaper);
-                const qreal coverage = (qPow(mixed, 1.0 / gamma) - paper) / (ink - paper);
-                values[level][i] = uchar(qBound(0, qRound(255 * coverage), 255));
-            }
-            values[level][0] = 0;
-            values[level][255] = 255;
-        }
+        using Factory = const WindowsTextCoverage &(*)();
+        static constexpr Factory tables[Levels] = {
+            table<0>, table<1>, table<2>, table<3>, table<4>, table<5>, table<6>, table<7>
+        };
+        return tables[channel * Levels / 256]();
     }
 
-    const uchar *forInk(QRgb ink) const
-    {
-        return values[qGray(ink) * Levels / 256];
-    }
-
-    const uchar *forChannel(int channel, bool isGreen = false) const
-    {
-        return (isGreen ? green : redBlue)[channel * Levels / 256];
-    }
+    uchar values[256];
+    uchar redBlue[256];
+    uchar green[256];
+    uchar gray[256];
 
 private:
+    template<int Level>
+    static const WindowsTextCoverage &table()
+    {
+        static const WindowsTextCoverage curves(Level);
+        return curves;
+    }
+
+    explicit WindowsTextCoverage(int level)
+    {
+        constexpr qreal gamma = 2.2;
+        // Expand the 3-bit ink level to sRGB. The reference LCD
+        // mask quantizes corrected coverages to 5:6:5 before blending.
+        const qreal foreground = ((level << 5) | (level << 2) | (level >> 1)) / 255.0;
+        const qreal background = 1 - foreground;
+        const qreal linearPaper = toLinear(background);
+        const qreal linearInk = toLinear(foreground);
+        for (int i = 0; i < 256; ++i) {
+            const qreal alpha = i / 255.0;
+            const qreal weight = alpha + 0.5 * alpha * (1 - alpha) * linearPaper;
+            const qreal mixed = fromLinear(linearPaper + weight * (linearInk - linearPaper));
+            const int value = qBound(0, qRound(255 * (mixed - background)
+                                              / (foreground - background)), 255);
+            gray[i] = uchar(value);
+            redBlue[i] = uchar(((value >> 3) * 255 + 15) / 31);
+            green[i] = uchar(((value >> 2) * 255 + 31) / 63);
+        }
+        // Keep the legacy transfer for clients without raw masks.
+        // Opposite brightness estimates the background without reading back
+        // the target or tying the cached glyph to a particular theme.
+        const qreal ink = qreal(level) / (Levels - 1);
+        const qreal paper = 1.0 - ink;
+        const qreal lightInk = qPow(ink, gamma);
+        const qreal lightPaper = qPow(paper, gamma);
+        for (int i = 1; i < 255; ++i) {
+            const qreal alpha = qreal(i) / 255;
+            const qreal weight = alpha + alpha * (1.0 - alpha) * lightPaper;
+            const qreal mixed = lightPaper + weight * (lightInk - lightPaper);
+            const qreal coverage = (qPow(mixed, 1.0 / gamma) - paper) / (ink - paper);
+            values[i] = uchar(qBound(0, qRound(255 * coverage), 255));
+        }
+        values[0] = 0;
+        values[255] = 255;
+    }
+
     static qreal toLinear(qreal c)
     {
         return c <= 0.04045 ? c / 12.92 : qPow((c + 0.055) / 1.055, 2.4);
@@ -6403,39 +6502,66 @@ private:
 
     // An even number of levels avoids a singularity at 50% gray.
     static constexpr int Levels = 8;
-    uchar values[Levels][256];
-    uchar redBlue[Levels][256];
-    uchar green[Levels][256];
 };
-
-static const WindowsTextCoverage &windowsTextCoverage()
-{
-    static const WindowsTextCoverage curves;
-    return curves;
-}
 
 const uchar *QRasterBuffer::outlineCurve(QRgb color)
 {
     // A vector outline has one coverage sample per pixel, unlike LCD glyphs.
-    return windowsTextCoverage().forChannel(qGray(color), true);
+    return WindowsTextCoverage::lookup(qGray(color)).green;
+}
+
+// An opaque LCD source needs alpha at least as high as each channel.
+// Use the maximum RGB565 coverage on Skia's 0..32 scale. Store only
+// one coverage on translucent destinations to keep the ink achromatic.
+static inline int lcdAlpha(int red, int green, int blue)
+{
+    const int level = qMax(red, qMax(green, blue)) >> 3;
+    return ((level + (level >> 4)) * 255) >> 5;
+}
+
+void QWindowsGlyphBatch::convert(QRgb *dst, int pitch, const uchar *src, int stride,
+                                 QSize size, QRgb ink, bool reverse)
+{
+    const uchar *red = WindowsTextCoverage::lookup(qRed(ink)).redBlue;
+    const uchar *green = WindowsTextCoverage::lookup(qGreen(ink)).green;
+    const uchar *blue = WindowsTextCoverage::lookup(qBlue(ink)).redBlue;
+    const int width = size.width();
+    for (int y = 0; y < size.height(); ++y, dst += pitch) {
+        const uchar *row = src + y * stride;
+        for (int x = 0; x < width; ++x, row += 3) {
+            const int r = red[row[reverse ? 2 : 0]];
+            const int g = green[row[1]];
+            const int b = blue[row[reverse ? 0 : 2]];
+            dst[x] = qRgba(r, g, b, lcdAlpha(r, g, b));
+        }
+    }
 }
 
 // As in SkScalerContext's pre-blend, apply the ink curves once per mask.
-// The spare byte stores the original achromatic coverage for ARGB surfaces.
+// The spare byte stores a single coverage for translucent destinations.
 void qt_prepareLcdMask(QRgb *dst, const QRgb *src, int count, QRgb color, QWindowsTextMask order,
                        const uchar *outlineCurve)
 {
-    const auto &curves = windowsTextCoverage();
-    const uchar *r = curves.forChannel(qRed(color));
-    const uchar *g = curves.forChannel(qGreen(color), true);
-    const uchar *b = curves.forChannel(qBlue(color));
+    if (order == QWindowsTextMask::GrayOutline) {
+        const auto *curve = WindowsTextCoverage::lookup(qGray(color)).gray;
+        for (int i = 0; i < count; ++i) {
+            const QRgb raw = src[i];
+            dst[i] = 0x01010101u * curve[(qRed(raw) + qGreen(raw) + qBlue(raw)) / 3];
+        }
+        return;
+    }
+    const uchar *r = WindowsTextCoverage::lookup(qRed(color)).redBlue;
+    const uchar *g = WindowsTextCoverage::lookup(qGreen(color)).green;
+    const uchar *b = WindowsTextCoverage::lookup(qBlue(color)).redBlue;
     const bool reverse = order == QWindowsTextMask::Bgr;
     for (int i = 0; i < count; ++i) {
         const QRgb raw = src[i];
-        const int gray = outlineCurve ? outlineCurve[(qRed(raw) + qGreen(raw) + qBlue(raw)) / 3]
-                                      : qRgbAvg(raw);
-        dst[i] = qRgba(r[reverse ? qBlue(raw) : qRed(raw)], g[qGreen(raw)],
-                       b[reverse ? qRed(raw) : qBlue(raw)], gray);
+        const int red = r[reverse ? qBlue(raw) : qRed(raw)];
+        const int green = g[qGreen(raw)];
+        const int blue = b[reverse ? qRed(raw) : qBlue(raw)];
+        const int alpha = outlineCurve ? outlineCurve[(qRed(raw) + qGreen(raw) + qBlue(raw)) / 3]
+                                       : lcdAlpha(red, green, blue);
+        dst[i] = qRgba(red, green, blue, alpha);
     }
 }
 
@@ -6444,15 +6570,43 @@ void qt_prepareLcdMask(QRgb *dst, const QRgb *src, int count, QRgb color, QWindo
 void qt_blitLcdMask(uchar *dst, int stride, const QImage &mask, const QRect &source, QRgb color)
 {
     const int width = source.width();
+    int height = source.height();
+    const qsizetype bpl = mask.bytesPerLine();
     const uchar *bits = mask.constScanLine(source.y()) + 4 * source.x();
 #if defined(QT_COMPILER_SUPPORTS_AVX2)
     if (width >= 8 && qCpuHasFeature(ArchHaswell)) {
         extern void qt_blitLcdMask_avx2(uchar *, int, const uchar *, int, int, int, QRgb);
-        qt_blitLcdMask_avx2(dst, stride, bits, mask.bytesPerLine(), width, source.height(), color);
+        qt_blitLcdMask_avx2(dst, stride, bits, int(bpl), width, height, color);
         return;
     }
 #endif
 #if defined(__SSE2__)
+    // On opposite black/white backgrounds, coverage or its complement
+    // is the exact output. The two vectors may overlap. Validate the
+    // entire row before either store and resume normal blending on mismatch.
+    if ((color == 0xff000000 || color == 0xffffffff) && width >= 4 && width <= 8) {
+        const auto alpha = _mm_set1_epi32(0xff000000);
+        const auto paper = _mm_set1_epi32(color ^ 0x00ffffff);
+        const int offset = (width - 4) * 4;
+        while (height > 0) {
+            const auto first = _mm_loadu_si128(reinterpret_cast<const __m128i *>(dst));
+            const auto last = _mm_loadu_si128(reinterpret_cast<const __m128i *>(dst + offset));
+            const auto same = _mm_and_si128(_mm_cmpeq_epi8(first, paper), _mm_cmpeq_epi8(last, paper));
+            if (_mm_movemask_epi8(same) != 0xffff)
+                break;
+            const auto apply = [&](int x) {
+                const auto coverage = _mm_loadu_si128(reinterpret_cast<const __m128i *>(bits + x));
+                const auto pixels = _mm_or_si128(alpha, _mm_xor_si128(coverage, paper));
+                _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + x), pixels);
+            };
+            apply(0);
+            apply(offset);
+            if (!--height)
+                return;
+            dst += stride;
+            bits += bpl;
+        }
+    }
     const auto zero = _mm_setzero_si128();
     const auto ink = _mm_unpacklo_epi8(_mm_set1_epi32(color), zero);
     const auto mix = [=](__m128i d, __m128i a) {
@@ -6463,7 +6617,7 @@ void qt_blitLcdMask(uchar *dst, int stride, const QImage &mask, const QRect &sou
                                             _mm_set1_epi16(128)), 8);
     };
 #endif
-    for (int y = 0; y < source.height(); ++y) {
+    for (int y = 0; y < height; ++y) {
         auto *row = reinterpret_cast<QRgb *>(dst);
         const auto *src = reinterpret_cast<const QRgb *>(bits);
         int x = 0;
@@ -6488,8 +6642,8 @@ void qt_blitLcdMask(uchar *dst, int stride, const QImage &mask, const QRect &sou
                 blend_pixel(row[x], color, qAlpha(src[x]));
             ++x;
         }
-        if (y + 1 < source.height()) {
-            bits += mask.bytesPerLine();
+        if (y + 1 < height) {
+            bits += bpl;
             dst += stride;
         }
     }
@@ -6520,12 +6674,14 @@ static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,
     const auto mask = qt_windowsTextMask();
     const uchar *red = nullptr, *green = nullptr, *blue = nullptr;
     const uchar *curve = nullptr;
+    const uchar *grayCurve = nullptr;
     if (adaptive && useGammaCorrection && color.isOpaque()) {
-        const auto &curves = windowsTextCoverage();
-        curve = curves.forInk(c);
-        red = curves.forChannel(qRed(c));
-        green = curves.forChannel(qGreen(c), true);
-        blue = curves.forChannel(qBlue(c));
+        const auto &coverage = WindowsTextCoverage::lookup(qGray(c));
+        curve = coverage.values;
+        grayCurve = coverage.gray;
+        red = WindowsTextCoverage::lookup(qRed(c)).redBlue;
+        green = WindowsTextCoverage::lookup(qGreen(c)).green;
+        blue = WindowsTextCoverage::lookup(qBlue(c)).redBlue;
     }
 #endif
     const auto blendText = [=](quint32 *pixel, uint coverage) {
@@ -6535,6 +6691,18 @@ static void qt_alphargbblit_argb32(QRasterBuffer *rasterBuffer,
         if (rasterBuffer->textOutlineCoverage && qAlpha(*pixel) != 255) {
             const int gray = (qRed(coverage) + qGreen(coverage) + qBlue(coverage)) / 3;
             blend_pixel(*pixel, c, rasterBuffer->textOutlineCoverage[gray]);
+            return;
+        }
+        if (curve && mask == QWindowsTextMask::GrayOutline) {
+            const int gray = (qRed(coverage) + qGreen(coverage) + qBlue(coverage)) / 3;
+            blend_pixel(*pixel, c, grayCurve[gray]);
+            return;
+        }
+        if (curve && qAlpha(*pixel) != 255
+                && (mask == QWindowsTextMask::Rgb || mask == QWindowsTextMask::Bgr)) {
+            const bool reverse = mask == QWindowsTextMask::Bgr;
+            blend_pixel(*pixel, c, lcdAlpha(red[reverse ? qBlue(coverage) : qRed(coverage)],
+                                            green[qGreen(coverage)], blue[reverse ? qRed(coverage) : qBlue(coverage)]));
             return;
         }
         if (curve && qAlpha(*pixel) == 255) {
@@ -7177,6 +7345,16 @@ static void qInitDrawhelperFunctions()
         extern void QT_FASTCALL comp_func_Source_avx2(uint *destPixels, const uint *srcPixels, int length, uint const_alpha);
         extern void QT_FASTCALL comp_func_SourceOver_avx2(uint *destPixels, const uint *srcPixels, int length, uint const_alpha);
         extern void QT_FASTCALL comp_func_solid_SourceOver_avx2(uint *destPixels, int length, uint color, uint const_alpha);
+        extern void QT_FASTCALL comp_func_Multiply_avx2(uint *, const uint *, int, uint);
+        extern void QT_FASTCALL comp_func_Screen_avx2(uint *, const uint *, int, uint);
+        extern void QT_FASTCALL comp_func_DestinationIn_avx2(uint *, const uint *, int, uint);
+        qt_functionForMode_C[QPainter::CompositionMode_DestinationIn] = comp_func_DestinationIn_avx2;
+        extern void QT_FASTCALL comp_func_DestinationOut_avx2(uint *, const uint *, int, uint);
+        qt_functionForMode_C[QPainter::CompositionMode_DestinationOut] = comp_func_DestinationOut_avx2;
+        extern void QT_FASTCALL comp_func_XOR_avx2(uint *, const uint *, int, uint);
+        qt_functionForMode_C[QPainter::CompositionMode_Xor] = comp_func_XOR_avx2;
+        qt_functionForMode_C[QPainter::CompositionMode_Multiply] = comp_func_Multiply_avx2;
+        qt_functionForMode_C[QPainter::CompositionMode_Screen] = comp_func_Screen_avx2;
         qt_functionForMode_C[QPainter::CompositionMode_Source] = comp_func_Source_avx2;
         qt_functionForMode_C[QPainter::CompositionMode_SourceOver] = comp_func_SourceOver_avx2;
         qt_functionForModeSolid_C[QPainter::CompositionMode_SourceOver] = comp_func_solid_SourceOver_avx2;
