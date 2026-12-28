@@ -1053,6 +1053,119 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, RasterCover
     return true;
 }
 
+// Scan one copy of a repeated arc, then merge its translated spans with
+// the other parts of the path. Do not paint until the entire merge succeeds.
+static bool appendArcSpans(QRasterPaintEnginePrivate *d, const QVectorPath &part,
+                           int copies, int step, QVector<QSpan> &result)
+{
+    auto *outline = d->outlineMapper->convertPath(part);
+    if (!outline)
+        return false;
+    RasterRecorder recorder{[](int, const QSpan *, void *) {}, nullptr, {}, false, nullptr};
+    d->rasterize(outline, RasterRecorder::record, static_cast<void *>(&recorder), nullptr);
+    const auto &spans = recorder.spans;
+    if (recorder.overflow || spans.size() * copies > 49152 - result.size())
+        return false;
+    if (spans.isEmpty())
+        return true;
+
+    QVector<QSpan> merged(result.size() + spans.size() * copies);
+    const QSpan *old = result.constData(), *end = old + result.size();
+    auto *out = merged.data();
+    for (QSpan span : spans) {
+        // Emit left to right even when the contour runs backwards.
+        int x = span.x + qMin(0, step) * (copies - 1);
+        if (x < 0 || x + qAbs(step) * (copies - 1) + span.len > d->deviceRect.right() + 1)
+            return false;
+        while (old != end && (old->y < span.y || (old->y == span.y && old->x < x)))
+            *out++ = *old++;
+        for (int j = 0; j < copies; ++j) {
+            span.x = short(x);
+            *out++ = span;
+            x += qAbs(step);
+        }
+    }
+    std::copy(old, end, out);
+    // Overlaps or interleaved copies require a full parity scan.
+    const auto *items = merged.constData();
+    for (int i = 1; i < merged.size(); ++i) {
+        if (items[i-1].y == items[i].y && items[i-1].x + items[i-1].len > items[i].x)
+            return false;
+    }
+    result.swap(merged);
+    return true;
+}
+
+// A horizontal chord contributes no crossings to an aliased odd-even
+// fill. Close each repeated cubic with that chord and leave a horizontal
+// line in its place. The independently scanned pieces must be disjoint.
+static bool scanRepeatedArcs(QRasterPaintEnginePrivate *d, const QVectorPath &path, QVector<QSpan> &result)
+{
+    using Type = QPainterPath::ElementType;
+    const Type cubic[] = { QPainterPath::MoveToElement, QPainterPath::CurveToElement,
+                           QPainterPath::CurveToDataElement, QPainterPath::CurveToDataElement };
+    const int count = path.elementCount();
+    const auto *types = path.elements();
+    const auto *points = reinterpret_cast<const QPointF *>(path.points());
+    QVarLengthArray<QPointF, 256> rest;
+    QVarLengthArray<Type, 256> commands;
+    int first = 0;
+    for (int i = 1; i + 11 < count; ++i) {
+        if (types[i] != QPainterPath::CurveToElement || points[i-1].y() != points[i+2].y())
+            continue;
+        const qreal dx = points[i+2].x() - points[i-1].x();
+        if (!(qAbs(dx) >= 1 && qAbs(dx) <= 32767) || dx != int(dx))
+            continue;
+        int last = i + 3;
+        while (last + 2 < count && types[last] == QPainterPath::CurveToElement) {
+            int j = 0;
+            for (; j < 3; ++j) {
+                if (points[last+j].x() != points[last+j-3].x() + dx
+                    || points[last+j].y() != points[last+j-3].y())
+                    break;
+            }
+            if (j != 3)
+                break;
+            last += 3;
+        }
+        const int copies = (last - i) / 3;
+        if (copies < 4)
+            continue;
+        if (!first) {
+            // A second contour can cut across every copy. Avoid scanning
+            // the repeated runs only to discard them during the merge.
+            if (std::find(types + 1, types + count, QPainterPath::MoveToElement) != types + count)
+                return false;
+            // Match QOutlineMapper's exact subdivision grid. With double
+            // precision the nine midpoint splits preserve translation.
+            const QRectF bounds = path.controlPointRect();
+            if (!QRectF(d->deviceRect).contains(bounds)
+                || !QRectF(d->outlineMapper->m_clip_rect).contains(bounds))
+                return false;
+            for (int k = 0; k < 2 * count; ++k) {
+                const qreal value = path.points()[k] * 64;
+                if (!(value >= 0 && value < QT_RASTER_COORD_LIMIT * 64) || value != int(value))
+                    return false;
+            }
+        }
+        const QVectorPath arc(path.points() + 2 * (i - 1), 4, cubic);
+        if (!appendArcSpans(d, arc, copies, int(dx), result))
+            return false;
+        rest.append(points + first, i - first);
+        commands.append(types + first, i - first);
+        rest.append(points[last - 1]);
+        commands.append(QPainterPath::LineToElement);
+        first = last;
+        i = last - 1;
+    }
+    if (!first || result.isEmpty())
+        return false;
+    rest.append(points + first, count - first);
+    commands.append(types + first, count - first);
+    const QVectorPath remainder(reinterpret_cast<const qreal *>(rest.constData()), rest.size(), commands.constData());
+    return appendArcSpans(d, remainder, 1, 0, result);
+}
+
 // Integer translation preserves coverage unless the device cut the outline.
 // Clipped entries require identical device bounds and zero translation.
 static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path,
@@ -1111,6 +1224,28 @@ static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path
             }
         }
     }
+    const auto saveSource = [&](RasterCoverage &entry) {
+        entry.vertices = QVector<qreal>(path.points(), path.points() + 2 * count);
+        entry.elements = QVector<QPainterPath::ElementType>(path.elements(), path.elements() + count);
+        entry.matrix = state->matrix;
+        entry.deviceBounds = bounds;
+        entry.pathHints = path.hints();
+    };
+    const auto store = [](RasterCoverage &&entry) {
+        pool.entries[pool.next++ & 7] = std::move(entry);
+        // Evict large entries before the per-thread working set exceeds 3 MiB.
+        qsizetype bytes = 0;
+        for (unsigned i = 1; i <= 8; ++i) {
+            auto &item = pool.entries[(pool.next - i) & 7];
+            bytes += item.points.capacity() * sizeof(QT_FT_Vector) + item.spans.capacity() * sizeof(QSpan)
+                   + (item.contours.capacity() + item.batchSizes.capacity()) * sizeof(int) + item.tags.capacity()
+                   + item.vertices.capacity() * sizeof(qreal) + item.elements.capacity() * sizeof(QPainterPath::ElementType);
+            for (const auto &strip : qAsConst(item.strips))
+                bytes += strip.capacity() * sizeof(QSpan);
+            if (bytes > 3 * 1024 * 1024)
+                item = RasterCoverage();
+        }
+    };
     if (keepSource && !aa && !legacy && !preserveBatches && blend != qt_span_clip
         && !path.hasWindingFill()) {
         auto &last = pool.entries[(pool.next - 1) & 7];
@@ -1118,6 +1253,18 @@ static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path
             if (!last.spans.isEmpty())
                 last.replay(blend, data, 0, 0);
             return;
+        }
+        if (sizeof(qreal) == sizeof(double) && count < 256 && path.isCurved()
+            && state->matrix.isIdentity() && blend != qt_span_fill_clipped) {
+            RasterCoverage arcs;
+            if (scanRepeatedArcs(d, path, arcs.spans)) {
+                saveSource(arcs);
+                arcs.flags = QT_FT_OUTLINE_EVEN_ODD_FILL;
+                arcs.opaque = true;
+                arcs.replay(blend, data, 0, 0);
+                store(std::move(arcs));
+                return;
+            }
         }
     }
     auto *o = d->outlineMapper->convertPath(path);
@@ -1188,11 +1335,7 @@ static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path
     }
     RasterCoverage entry;
     if (keepSource) {
-        entry.vertices = QVector<qreal>(path.points(), path.points() + 2 * count);
-        entry.elements = QVector<QPainterPath::ElementType>(path.elements(), path.elements() + count);
-        entry.matrix = state->matrix;
-        entry.deviceBounds = bounds;
-        entry.pathHints = path.hints();
+        saveSource(entry);
     }
     entry.points.resize(o->n_points);
     memcpy(entry.points.data(), o->points, o->n_points * sizeof(QT_FT_Vector));
@@ -1252,19 +1395,7 @@ static void rasterizeShape(QRasterPaintEnginePrivate *d, const QVectorPath &path
     if (!recorder.overflow && (!recorder.spans.isEmpty() || !entry.strips.isEmpty())
         && recorder.spans.size() <= 4 * 49152) {
         entry.spans.swap(recorder.spans);
-        pool.entries[pool.next++ & 7] = std::move(entry);
-        // Evict large entries before the per-thread working set exceeds 3 MiB.
-        qsizetype bytes = 0;
-        for (unsigned i = 1; i <= 8; ++i) {
-            auto &item = pool.entries[(pool.next - i) & 7];
-            bytes += item.points.capacity() * sizeof(QT_FT_Vector) + item.spans.capacity() * sizeof(QSpan)
-                   + (item.contours.capacity() + item.batchSizes.capacity()) * sizeof(int) + item.tags.capacity()
-                   + item.vertices.capacity() * sizeof(qreal) + item.elements.capacity() * sizeof(QPainterPath::ElementType);
-            for (const auto &strip : qAsConst(item.strips))
-                bytes += strip.capacity() * sizeof(QSpan);
-            if (bytes > 3 * 1024 * 1024)
-                item = RasterCoverage();
-        }
+        store(std::move(entry));
     }
 }
 } // namespace
