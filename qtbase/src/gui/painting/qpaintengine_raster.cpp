@@ -940,8 +940,14 @@ static bool rasterBands(QT_FT_Outline *outline, const QRect &bounds, RasterCover
         auto &pool = rasterScratch();
         // Allow room for the raster worker in addition to 256 KiB of cells.
         // A sparse perimeter needs cells only at the few crossings on each row.
-        const int bytes = detailed ? 144 * 1024 : (sparse || tile) ? 128 * 1024 : compact ? (256 + 16) * 1024
-                        : 1024 * 1024;
+        // gray_convert_glyph needs at least eight rows for its block map.
+        // TDenseCell contains a long and an int, doubling in size on LP64.
+        constexpr int detailedBytes = (sizeof(long) == 8 ? 256 : 144) * 1024;
+        // For small tiles leave room for the worker in addition to the
+        // 128 KiB minimum for gray_convert_glyph's short block-map strips.
+        constexpr int tileBytes = (128 + 16) * 1024;
+        const int bytes = detailed ? detailedBytes : sparse ? 128 * 1024 : tile ? tileBytes
+                        : compact ? (256 + 16) * 1024 : 1024 * 1024;
         for (;;) {
             const int job = next.fetchAndAddRelaxed(1);
             if (job >= count)
@@ -2057,7 +2063,7 @@ static void runRasterBatch(int count, const Render &render, int workerLimit)
 // Each worker owns complete scanlines. No painter state or clip may be
 // changed while these synchronous jobs are running.
 template <typename Render>
-static void rasterRows(int height, const Render &render)
+static void rasterRows(int height, const Render &render, int workerLimit = 3)
 {
     QAtomicInt next(0);
     const int step = (height + 7) / 8;
@@ -2068,7 +2074,7 @@ static void rasterRows(int height, const Render &render)
                 break;
             render(y, qMin(step, height - y));
         }
-    });
+    }, workerLimit);
 }
 
 static bool separateBuffers(const QRasterBuffer *dst, const uchar *src, qsizetype stride, int height)
@@ -2186,9 +2192,17 @@ void QRasterPaintEnginePrivate::drawImage(const QPointF &pt,
     auto *dst = rasterBuffer->buffer() + x * dstSize + y * dstBPL;
     if (dstSize == 4 && srcSize == 4 && qint64(iw) * ih >= (img.hasAlphaChannel() ? 192 : 512) * 1024 && ih >= 64
         && separateBuffers(rasterBuffer.data(), img.constBits(), srcBPL, img.height())) {
+#if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM_64)
+        // Large premultiplied blits saturate memory bandwidth with two threads.
+        const int limit = img.format() == QImage::Format_ARGB32_Premultiplied
+                && rasterBuffer->format == QImage::Format_ARGB32_Premultiplied
+                && qint64(iw) * ih >= 4096 * 1024 ? 1 : 3;
+#else
+        constexpr int limit = 3;
+#endif
         rasterRows(ih, [=](int row, int n) {
             func(dst + row * dstBPL, dstBPL, srcBits + row * srcBPL, srcBPL, iw, n, alpha);
-        });
+        }, limit);
     } else {
         func(dst, dstBPL, srcBits, srcBPL, iw, ih, alpha);
     }
@@ -2258,22 +2272,31 @@ void QRasterPaintEnginePrivate::blitImage(const QPointF &pt,
     // blit..
     int dstSize = rasterBuffer->bytesPerPixel();
     qsizetype dstBPL = rasterBuffer->bytesPerLine();
-    const uint *src = (const uint *) srcBits;
-    uint *dst = reinterpret_cast<uint *>(rasterBuffer->buffer() + x * dstSize + y * dstBPL);
+    uchar *dst = rasterBuffer->buffer() + x * dstSize + y * dstBPL;
 
     const int len = iw * (qt_depthForFormat(rasterBuffer->format) >> 3);
 #if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM_64)
-    // A single contiguous copy avoids waking the raster workers on Apple Silicon.
+    // Contiguous copies avoid waking the raster workers on Apple Silicon.
     if (dstBPL == len && srcBPL == len
             && separateBuffers(rasterBuffer.data(), img.constBits(), srcBPL, img.height())) {
-        memcpy(dst, src, size_t(len) * ih);
+        // After a clear the last rows are more likely to remain in cache.
+        // Copy at most the last 8 MiB in reverse block order, keeping
+        // memcpy sequential inside each block and for the remaining prefix.
+        constexpr size_t block = 1024 * 1024;
+        size_t remaining = size_t(len) * ih;
+        if (remaining >= 4 * block) {
+            for (int i = 0; i < 8 && remaining > block; ++i) {
+                remaining -= block;
+                memcpy(dst + remaining, srcBits + remaining, block);
+            }
+        }
+        memcpy(dst, srcBits, remaining);
         return;
     }
 #endif
     const auto copy = [=](int first, int rows) {
         for (int i = first; i < first + rows; ++i)
-            memcpy(reinterpret_cast<uchar *>(dst) + i * dstBPL,
-                   reinterpret_cast<const uchar *>(src) + i * srcBPL, len);
+            memcpy(dst + i * dstBPL, srcBits + i * srcBPL, len);
     };
     if (qint64(iw) * ih >= 512 * 1024 && ih >= 64 && dstSize == 4
         && separateBuffers(rasterBuffer.data(), img.constBits(), srcBPL, img.height()))
@@ -2661,8 +2684,21 @@ static inline void fillOpaqueRows(QRasterBuffer *rb, int x, int y, int width, in
 #endif
 #if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM_64)
     if (width >= 256) {
-        for (int row = y; row < y + height; ++row)
-            memset_pattern4(rb->scanLine(row) + x * 4, &color, size_t(width) * 4);
+        // Keep the colour in one register across rows. Consecutive paired stores
+        // avoid interleaving equal lanes and amortize loop overhead on wide spans.
+        const auto pixels = vdupq_n_u32(color);
+        for (int row = y; row < y + height; ++row) {
+            auto *dst = reinterpret_cast<uint *>(rb->scanLine(row)) + x;
+            int i = 0;
+            for (; i <= width - 64; i += 64) {
+                for (int j = 0; j < 64; j += 4)
+                    vst1q_u32(dst + i + j, pixels);
+            }
+            for (; i <= width - 4; i += 4)
+                vst1q_u32(dst + i, pixels);
+            if (i < width)
+                vst1q_u32(dst + width - 4, pixels);
+        }
         return;
     }
 #endif
@@ -2759,16 +2795,35 @@ static void fillRect_normalized(const QRect &r, QSpanData *data,
                                    && data->solidColor.isOpaque())))
         {
 #if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM_64)
-            // Keep 1080p and 1440p fills on the calling thread.
             constexpr int parallelThreshold = 4096 * 1024;
+            // A contiguous surface goes through a single streaming qt_memfill.
+            // Splitting it across threads adds CPU cost without improving throughput.
+            constexpr int fillWorkers = 1;
+            const bool contiguous = data->rasterBuffer->bytesPerLine() == qsizetype(width) * 4;
+            const qint64 pixels = qint64(width) * height;
+            const bool parallelFill = !contiguous && pixels >= parallelThreshold;
+            if (width >= 256 && pixels < parallelThreshold
+                    && data->rasterBuffer->format == QImage::Format_ARGB32_Premultiplied) {
+                // After a clear, the last rows are more likely to remain in cache.
+                // Use paired stores there and stream the rest with qt_memfill32.
+                constexpr int cachePixels = 8 * 1024 * 1024 / sizeof(uint);
+                const int rows = pixels <= cachePixels ? height : cachePixels / (2 * width);
+                fillOpaqueRows(data->rasterBuffer, x1, y1 + height - rows, width, rows,
+                               data->solidColor.toArgb32());
+                if (rows < height)
+                    data->fillRect(data->rasterBuffer, x1, y1, width, height - rows, data->solidColor);
+                return;
+            }
 #else
             constexpr int parallelThreshold = 1024 * 1024;
+            constexpr int fillWorkers = 3;
+            const bool parallelFill = qint64(width) * height >= parallelThreshold;
 #endif
-            if (qint64(width) * height >= parallelThreshold && height >= 64
+            if (parallelFill && height >= 64
                 && data->rasterBuffer->format == QImage::Format_ARGB32_Premultiplied) {
                 rasterRows(height, [=](int row, int n) {
                     data->fillRect(data->rasterBuffer, x1, y1 + row, width, n, data->solidColor);
-                });
+                }, fillWorkers);
             } else {
                 data->fillRect(data->rasterBuffer, x1, y1, width, height, data->solidColor);
             }
@@ -5650,6 +5705,57 @@ struct RasterGlyphAtlas : QImageTextureGlyphCache
 {
     using QImageTextureGlyphCache::QImageTextureGlyphCache;
     int phaseCount = 0;
+
+    void beginFillTexture() override
+    {
+        if (m_pendingGlyphs.size() < 128 || m_format != QFontEngine::Format_A8
+                || m_current_fontengine->type() != QFontEngine::Mac || m_transform.type() > QTransform::TxScale)
+            return;
+        const auto *batch = static_cast<const QMacGlyphBatch *>(
+                m_current_fontengine->userData().toMap().value(QMacGlyphBatch::key()).value<void *>());
+        if (!batch)
+            return;
+
+        struct Job {
+            GlyphAndSubPixelPosition key;
+            Coord coord;
+            QImage mask;
+        };
+        // Bound temporary mask storage even for an entire document's worth of glyphs.
+        const int capacity = qMin(m_pendingGlyphs.size(), 512);
+        QVector<Job> jobs;
+        jobs.reserve(capacity);
+        const bool dark = qt_mac_applicationIsInDarkMode();
+        auto it = m_pendingGlyphs.cbegin();
+        while (it != m_pendingGlyphs.cend()) {
+            jobs.clear();
+            while (jobs.size() < capacity && it != m_pendingGlyphs.cend()) {
+                jobs.append({it.key(), it.value(), {}});
+                ++it;
+            }
+
+            const int count = jobs.size();
+            auto *data = jobs.data();
+            QAtomicInt next(0);
+            runRasterBatch(count, [&] {
+                QMacGlyphBatch::Worker worker{{}, dark};
+                for (;;) {
+                    const int first = next.fetchAndAddRelaxed(8);
+                    if (first >= count)
+                        break;
+                    for (int i = first; i < qMin(first + 8, count); ++i) {
+                        auto &job = data[i];
+                        job.mask = batch->render(m_current_fontengine, job.key.glyph,
+                                                 job.key.subPixelPosition, m_transform, worker);
+                    }
+                }
+            }, 2);
+            // Only the drawing thread writes to the atlas.
+            for (auto &job : jobs)
+                storeGlyph(job.coord, std::move(job.mask));
+        }
+        m_pendingGlyphs.clear();
+    }
 };
 
 // Bound large and rotated masks separately from the regular, growing glyph atlas.

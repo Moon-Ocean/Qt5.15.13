@@ -3126,13 +3126,25 @@ static const uint * QT_FASTCALL fetchTransformedBilinearARGB32PM(uint *buffer, c
             const qreal px = fx * iw - qreal(0.5);
             const qreal py = fy * iw - qreal(0.5);
 
-            int x1 = int(px) - (px < 0);
-            int x2;
-            int y1 = int(py) - (py < 0);
-            int y2;
-
-            int distx = int((px - x1) * 256);
-            int disty = int((py - y1) * 256);
+            int x1, x2, y1, y2, distx, disty;
+            if (blendType == BlendTransformedBilinear) {
+                // Split the 8-bit fractional weights from the pixel indices
+                // with one conversion per axis. Use a wide intermediate so
+                // scaling does not reduce the range of the original indices.
+                // Negative samples clamp to the edge; tiling needs the exact
+                // negative fraction and keeps the original calculation.
+                const qint64 ix = qint64(px * 256);
+                const qint64 iy = qint64(py * 256);
+                x1 = int(ix >> 8);
+                y1 = int(iy >> 8);
+                distx = ix & 255;
+                disty = iy & 255;
+            } else {
+                x1 = int(px) - (px < 0);
+                y1 = int(py) - (py < 0);
+                distx = int((px - x1) * 256);
+                disty = int((py - y1) * 256);
+            }
 
             fetchTransformedBilinear_pixelBounds<blendType>(image.width, image.x1, image.x2 - 1, x1, x2);
             fetchTransformedBilinear_pixelBounds<blendType>(image.height, image.y1, image.y2 - 1, y1, y2);
@@ -3140,12 +3152,11 @@ static const uint * QT_FASTCALL fetchTransformedBilinearARGB32PM(uint *buffer, c
             const uint *s1 = (const uint *)data->texture.scanLine(y1);
             const uint *s2 = (const uint *)data->texture.scanLine(y2);
 
-            uint tl = s1[x1];
-            uint tr = s1[x2];
-            uint bl = s2[x1];
-            uint br = s2[x2];
-
-            *b = interpolate_4_pixels(tl, tr, bl, br, distx, disty);
+            // Load adjacent pairs only when both pixels are inside the row.
+            if (blendType == BlendTransformedBilinear && x1 != x2)
+                *b = interpolate_4_pixels(s1 + x1, s2 + x1, distx, disty);
+            else
+                *b = interpolate_4_pixels(s1[x1], s1[x2], s2[x1], s2[x2], distx, disty);
 
             fx += fdx;
             fy += fdy;

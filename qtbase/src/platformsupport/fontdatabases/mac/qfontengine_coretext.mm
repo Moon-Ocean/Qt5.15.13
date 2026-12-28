@@ -50,6 +50,7 @@
 #include <private/qimage_p.h>
 
 #include <cmath>
+#include <memory>
 
 #if defined(Q_OS_MACOS)
 #import <AppKit/AppKit.h>
@@ -283,6 +284,19 @@ void QCoreTextFontEngine::init()
     underlinePos = -QFixed::fromReal(CTFontGetUnderlinePosition(ctfont));
 
     cache_cost = (CTFontGetAscent(ctfont) + CTFontGetDescent(ctfont)) * avgCharWidth.toInt() * 2000;
+
+#ifdef Q_OS_MACOS
+    if (glyphFormat == Format_A8) {
+        static QMacGlyphBatch batch = {
+            [](QFontEngine *engine, quint32 glyph, QFixed phase, const QTransform &matrix,
+               QMacGlyphBatch::Worker &worker) {
+                auto *face = static_cast<QCoreTextFontEngine *>(engine);
+                return face->imageForGlyph(glyph, phase, matrix, QColor(), true, std::addressof(worker.bitmap), worker.dark);
+            }
+        };
+        setUserData(QVariantMap{{QMacGlyphBatch::key(), QVariant::fromValue(static_cast<void *>(&batch))}});
+    }
+#endif
 
     // HACK hb_coretext requires both CTFont and CGFont but user_data is only void*
     Q_ASSERT((void *)(&ctfont + 1) == (void *)&cgFont);
@@ -774,20 +788,55 @@ qreal QCoreTextFontEngine::fontSmoothingGamma()
     return 2.0;
 }
 
-QImage QCoreTextFontEngine::imageForGlyph(glyph_t glyph, QFixed subPixelPosition, const QTransform &matrix, const QColor &color)
+QImage QCoreTextFontEngine::imageForGlyph(glyph_t glyph, QFixed subPixelPosition, const QTransform &matrix,
+                                         const QColor &color, bool alphaOnly,
+                                         QCFType<CGContextRef> *scratch, bool dark)
 {
-    glyph_metrics_t br = alphaMapBoundingBox(glyph, subPixelPosition, matrix, glyphFormat);
+    const glyph_metrics_t br = alphaMapBoundingBox(glyph, subPixelPosition, matrix, glyphFormat);
+    const int width = br.width.ceil().toInt();
+    const int height = br.height.ceil().toInt();
+    if (width <= 0 || height <= 0)
+        return {};
 
-    QImage::Format imageFormat = hasColorGlyphs() ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32;
-    QImage im(br.width.ceil().toInt(), br.height.ceil().toInt(), imageFormat);
-    if (!im.width() || !im.height())
-        return im;
-
-    QCFType<CGColorSpaceRef> colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    QCFType<CGContextRef> ctx = CGBitmapContextCreate(im.bits(), im.width(), im.height(),
-                                             8, im.bytesPerLine(), colorspace,
-                                             qt_mac_bitmapInfoForImage(im));
-    Q_ASSERT(ctx);
+    QImage im;
+    QCFType<CGContextRef> ctx;
+#ifdef Q_OS_MACOS
+    // The caller receives a separate A8 mask. Keep a bounded RGB scratch
+    // surface per worker, or per font engine when drawing on a single thread.
+    if (alphaOnly && glyphFormat == Format_A8 && width <= 256 && height <= 256) {
+        auto &bitmap = scratch ? *scratch : maskContext;
+        if (!bitmap || int(CGBitmapContextGetWidth(bitmap)) < width
+                || int(CGBitmapContextGetHeight(bitmap)) < height) {
+            const int size = (qMax(width, height) + 31) & ~31;
+            QCFType<CGColorSpaceRef> space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            bitmap = CGBitmapContextCreate(nullptr, size, size, 8, size * 4, space,
+                                            kCGBitmapByteOrder32Host | kCGImageAlphaNoneSkipFirst);
+        }
+        if (bitmap) {
+            ctx = bitmap;
+            const int stride = int(CGBitmapContextGetBytesPerRow(ctx));
+            const int top = int(CGBitmapContextGetHeight(ctx)) - height;
+            auto *data = static_cast<uchar *>(CGBitmapContextGetData(ctx)) + top * stride;
+            // CG uses a bottom-left origin. The QImage view starts at the top of the glyph.
+            im = QImage(data, width, height, stride, QImage::Format_RGB32);
+            if (im.isNull())
+                return {};
+        }
+    }
+#else
+    Q_UNUSED(scratch);
+    Q_UNUSED(dark);
+#endif
+    if (!ctx) {
+        im = QImage(width, height, hasColorGlyphs() ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32);
+        if (im.isNull())
+            return {};
+        QCFType<CGColorSpaceRef> colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        ctx = CGBitmapContextCreate(im.bits(), width, height, 8, im.bytesPerLine(), colorspace,
+                                    qt_mac_bitmapInfoForImage(im));
+        if (!ctx)
+            return {};
+    }
 
     CGContextSetShouldAntialias(ctx, shouldAntialias());
 
@@ -807,7 +856,7 @@ QImage QCoreTextFontEngine::imageForGlyph(glyph_t glyph, QFixed subPixelPosition
             // should propagate the fill color all the way from the paint engine, and include it
             //in the key for the glyph cache.
 
-            if (!qt_mac_applicationIsInDarkMode())
+            if (!(scratch ? dark : qt_mac_applicationIsInDarkMode()))
                 return kCGColorBlack;
         }
         return kCGColorWhite;
@@ -875,7 +924,18 @@ QImage QCoreTextFontEngine::imageForGlyph(glyph_t glyph, QFixed subPixelPosition
         im.invertPixels();
 #endif
 
-    return im;
+    if (!alphaOnly)
+        return im;
+    QImage alphaMap(width, height, QImage::Format_Alpha8);
+    if (alphaMap.isNull())
+        return {};
+    for (int y = 0; y < height; ++y) {
+        const auto *src = reinterpret_cast<const QRgb *>(im.constScanLine(y));
+        uchar *dst = alphaMap.scanLine(y);
+        for (int x = 0; x < width; ++x)
+            dst[x] = qGray(src[x]);
+    }
+    return alphaMap;
 }
 
 QImage QCoreTextFontEngine::alphaMapForGlyph(glyph_t glyph, QFixed subPixelPosition)
@@ -888,21 +948,7 @@ QImage QCoreTextFontEngine::alphaMapForGlyph(glyph_t glyph, QFixed subPixelPosit
     if (x.type() > QTransform::TxScale)
         return QFontEngine::alphaMapForGlyph(glyph, subPixelPosition, x);
 
-    QImage im = imageForGlyph(glyph, subPixelPosition, x);
-
-    QImage alphaMap(im.width(), im.height(), QImage::Format_Alpha8);
-
-    for (int y=0; y<im.height(); ++y) {
-        uint *src = (uint*) im.scanLine(y);
-        uchar *dst = alphaMap.scanLine(y);
-        for (int x=0; x<im.width(); ++x) {
-            *dst = qGray(*src);
-            ++dst;
-            ++src;
-        }
-    }
-
-    return alphaMap;
+    return imageForGlyph(glyph, subPixelPosition, x, QColor(), true);
 }
 
 QImage QCoreTextFontEngine::alphaRGBMapForGlyph(glyph_t glyph, QFixed subPixelPosition, const QTransform &x)

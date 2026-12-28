@@ -175,6 +175,9 @@ public:
 
     inline const QImage &image() const { return m_image; }
 
+protected:
+    void storeGlyph(const Coord &coord, QImage mask);
+
 private:
     QImage m_image;
 };

@@ -137,12 +137,17 @@ public:
 protected:
     QCoreTextFontEngine(const QFontDef &def);
     void init();
-    QImage imageForGlyph(glyph_t glyph, QFixed subPixelPosition, const QTransform &m, const QColor &color = QColor());
+    QImage imageForGlyph(glyph_t glyph, QFixed subPixelPosition, const QTransform &m,
+                         const QColor &color = QColor(), bool alphaOnly = false,
+                         QCFType<CGContextRef> *scratch = nullptr, bool dark = false);
     void loadAdvancesForGlyphs(QVarLengthArray<CGGlyph> &cgGlyphs, QGlyphLayout *glyphs) const;
     bool hasColorGlyphs() const;
     bool shouldAntialias() const;
     bool shouldSmoothFont() const;
 
+#ifdef Q_OS_MACOS
+    QCFType<CGContextRef> maskContext;
+#endif
     QCFType<CTFontRef> ctfont;
     QCFType<CGFontRef> cgFont;
     int synthesisFlags;

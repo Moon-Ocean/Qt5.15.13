@@ -134,6 +134,7 @@ public:
     void begin(int top, int bottom, int left, int right,
                Qt::FillRule fillRule, bool legacyRounding, QSpanBuffer *spanBuffer);
     void end();
+    void reserveLines(int count) { m_lines.reserve(qMin(count, 2048)); }
 
     void mergeCurve(const QT_FT_Vector &a, const QT_FT_Vector &b,
                     const QT_FT_Vector &c, const QT_FT_Vector &d);
@@ -418,29 +419,48 @@ bool QScanConverter::scanSparseRows()
     }
     Q_ASSERT(count == 0);
     Line *active[limit];
+    // Keep the surviving edges ordered for the next row. Only new
+    // edges and edges that crossed a neighbour need to move backwards.
+    const auto insert = [&](Line *line, int index) {
+        while (index && line->x < active[index - 1]->x) {
+            active[index] = active[index - 1];
+            --index;
+        }
+        active[index] = line;
+    };
     for (int y = m_top; y <= m_bottom; ++y) {
         for (int n = rows[y - m_top].head; n; n = next[n - 1])
-            active[count++] = &m_lines.at(n - 1);
-        for (int i = 1; i < count; ++i) {
-            Line *line = active[i];
-            int j = i;
-            while (j && line->x < active[j-1]->x) {
-                active[j] = active[j-1];
-                --j;
-            }
-            active[j] = line;
-        }
-        int winding = 0, x = 0, keep = 0;
-        for (int i = 0; i < count; ++i) {
-            Line *line = active[i];
-            const int current = Q16Dot16ToInt(line->x);
-            if (winding & m_fillRuleMask)
-                m_spanBuffer->addSpan(x, current - x, y, 0xff);
-            winding += line->winding;
-            x = current;
+            insert(&m_lines.at(n - 1), count++);
+        int keep = 0;
+        const auto advance = [&](Line *line) {
             if (y < line->bottom) {
                 line->x += line->delta;
-                active[keep++] = line;
+                insert(line, keep++);
+            }
+        };
+        if (m_fillRuleMask == 1) {
+            // Each edge toggles parity. Read both ends before advancing
+            // either one, as compacting can overwrite earlier slots.
+            for (int i = 0; i + 1 < count; i += 2) {
+                Line *left = active[i], *right = active[i + 1];
+                const int x = Q16Dot16ToInt(left->x);
+                m_spanBuffer->addSpan(x, Q16Dot16ToInt(right->x) - x, y, 0xff);
+                advance(left);
+                advance(right);
+            }
+            // An open contour can have an unpaired edge.
+            if (count & 1)
+                advance(active[count - 1]);
+        } else {
+            int winding = 0, x = 0;
+            for (int i = 0; i < count; ++i) {
+                Line *line = active[i];
+                const int current = Q16Dot16ToInt(line->x);
+                if (winding)
+                    m_spanBuffer->addSpan(x, current - x, y, 0xff);
+                winding += line->winding;
+                x = current;
+                advance(line);
             }
         }
         count = keep;
@@ -692,11 +712,14 @@ void QScanConverter::mergeLine(QT_FT_Vector a, QT_FT_Vector b)
                                                   IntToQ16Dot16(iTop)
                                                   + Q16Dot16Factor/2 - (a.y * (1 << 10)));
 
-            if (clip(xFP, iTop, iBottom, slopeFP, m_leftFP, winding))
-                return;
-
-            if (clip(xFP, iTop, iBottom, slopeFP, m_rightFP, winding))
-                return;
+            // Fixed point x advances monotonically. A line with both
+            // samples strictly inside the clip needs no edge splitting.
+            const qint64 last = xFP + qint64(slopeFP) * (iBottom - iTop);
+            if (xFP <= m_leftFP || xFP >= m_rightFP || last <= m_leftFP || last >= m_rightFP) {
+                if (clip(xFP, iTop, iBottom, slopeFP, m_leftFP, winding)
+                    || clip(xFP, iTop, iBottom, slopeFP, m_rightFP, winding))
+                    return;
+            }
 
             Q_ASSERT(xFP >= m_leftFP);
 
@@ -1283,6 +1306,10 @@ void QRasterizer::rasterize(const QT_FT_Outline *outline, Qt::FillRule fillRule)
 
     d->scanConverter.begin(iTopBound, iBottomBound, d->clipRect.left(), d->clipRect.right(), fillRule, d->legacyRounding, &buffer);
 
+    // A flattened outline usually contributes one edge per segment.
+    // Bound the initial allocation for paths clipped to a few rows.
+    if (outline->n_points >= 256)
+        d->scanConverter.reserveLines(outline->n_points);
     int first = 0;
     for (int i = 0; i < outline->n_contours; ++i) {
         const int last = outline->contours[i];

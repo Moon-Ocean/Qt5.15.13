@@ -592,16 +592,31 @@ QT_FT_END_STMNT
 // The new render-line implementation is not yet used
 #if 1
 
-  /*************************************************************************/
-  /*                                                                       */
-  /* Render a scanline as one or more cells.                               */
-  /*                                                                       */
-  static void
+  /* Full rows inside the clip can write directly to the marked cells.
+     Partial or clipped rows still need the current cell accumulator. */
+  static GRAY_INLINE void
+  gray_accumulate_scanline_cell( RAS_ARG_ TCoord x, TCoord y, TArea area, TCoord cover, int direct )
+  {
+    if ( direct )
+    {
+      if ( cover )
+        gray_add_block_cell( RAS_VAR_ x - ras.min_ex + 1, y - ras.min_ey, area, cover );
+    }
+    else
+    {
+      ras.area += area;
+      ras.cover += cover;
+    }
+  }
+
+  /* Render a scanline as one or more cells. */
+  static GRAY_INLINE void
   gray_render_scanline( RAS_ARG_ TCoord  ey,
                                  TPos    x1,
                                  TCoord  y1,
                                  TPos    x2,
-                                 TCoord  y2 )
+                                 TCoord  y2,
+                                 int     direct )
   {
     TCoord  ex1, ex2, fx1, fx2, delta, mod;
     int     p, first, dx;
@@ -618,7 +633,8 @@ QT_FT_END_STMNT
     /* trivial case.  Happens often */
     if ( y1 == y2 )
     {
-      gray_set_cell( RAS_VAR_ ex2, ey );
+      if ( !direct )
+        gray_set_cell( RAS_VAR_ ex2, ey );
       return;
     }
 
@@ -627,8 +643,7 @@ QT_FT_END_STMNT
     if ( ex1 == ex2 )
     {
       delta      = y2 - y1;
-      ras.area  += (TArea)( fx1 + fx2 ) * delta;
-      ras.cover += delta;
+      gray_accumulate_scanline_cell( RAS_VAR_ ex1, ey, (TArea)( fx1 + fx2 ) * delta, delta, direct );
       return;
     }
 
@@ -649,11 +664,11 @@ QT_FT_END_STMNT
 
     QT_FT_DIV_MOD( TCoord, p, dx, delta, mod );
 
-    ras.area  += (TArea)( fx1 + first ) * delta;
-    ras.cover += delta;
+    gray_accumulate_scanline_cell( RAS_VAR_ ex1, ey, (TArea)( fx1 + first ) * delta, delta, direct );
 
     ex1 += incr;
-    gray_set_cell( RAS_VAR_ ex1, ey );
+    if ( !direct )
+      gray_set_cell( RAS_VAR_ ex1, ey );
     y1  += delta;
 
     if ( ex1 != ex2 )
@@ -676,17 +691,16 @@ QT_FT_END_STMNT
           delta++;
         }
 
-        ras.area  += (TArea)ONE_PIXEL * delta;
-        ras.cover += delta;
+        gray_accumulate_scanline_cell( RAS_VAR_ ex1, ey, (TArea)ONE_PIXEL * delta, delta, direct );
         y1        += delta;
         ex1       += incr;
-        gray_set_cell( RAS_VAR_ ex1, ey );
+        if ( !direct )
+          gray_set_cell( RAS_VAR_ ex1, ey );
       }
     }
 
     delta      = y2 - y1;
-    ras.area  += (TArea)( fx2 + ONE_PIXEL - first ) * delta;
-    ras.cover += delta;
+    gray_accumulate_scanline_cell( RAS_VAR_ ex2, ey, (TArea)( fx2 + ONE_PIXEL - first ) * delta, delta, direct );
   }
 
 
@@ -742,7 +756,7 @@ QT_FT_END_STMNT
     /* everything is on a single scanline */
     if ( ey1 == ey2 )
     {
-      gray_render_scanline( RAS_VAR_ ey1, ras.x, fy1, to_x, fy2 );
+      gray_render_scanline( RAS_VAR_ ey1, ras.x, fy1, to_x, fy2, 0 );
       goto End;
     }
 
@@ -836,7 +850,7 @@ QT_FT_END_STMNT
     }
 
     x = ras.x + delta;
-    gray_render_scanline( RAS_VAR_ ey1, ras.x, fy1, x, (TCoord)first );
+    gray_render_scanline( RAS_VAR_ ey1, ras.x, fy1, x, (TCoord)first, 0 );
 
     ey1 += incr;
     gray_set_cell( RAS_VAR_ TRUNC( x ), ey1 );
@@ -862,26 +876,19 @@ QT_FT_END_STMNT
       }
       mod -= (int)dy;
 
-      /* Walk the full rows of steep edges directly. The starting
-         partial row is already committed; leave the final partial
-         row to the normal cell accumulator. */
-      if ( ras.block_map && ras.count_ex >= 512 && ey1 != ey2 && dx > -dy && dx < dy
+      /* X advances monotonically. If both endpoints are inside, all
+         full rows can bypass clipping and the pending cell. Preserve
+         the same quotient and remainder when stepping between rows. */
+      if ( ras.block_map && ras.count_ex >= 512 && ey1 != ey2
            && TRUNC( x ) >= ras.min_ex && TRUNC( x ) < ras.max_ex
            && TRUNC( to_x ) >= ras.min_ex && TRUNC( to_x ) < ras.max_ex )
       {
-        const TCoord height = incr * ONE_PIXEL;
         while ( ey1 != ey2 && (unsigned int)(ey1 - ras.min_ey) < (unsigned int)ras.count_ey )
         {
-          const TCoord col = TRUNC( x );
-          const TCoord row = ey1 - ras.min_ey;
           const TCoord phase = mod + rem;
           x2 = x + lift + (phase >= 0);
-          if ( TRUNC( x2 ) != col )
-            break;
           mod = phase - (phase >= 0 ? dy : 0);
-          gray_add_block_cell( RAS_VAR_ (unsigned int)(col - ras.min_ex + 1), row,
-                               (TArea)((x & (ONE_PIXEL - 1)) + (x2 & (ONE_PIXEL - 1))) * height,
-                               height );
+          gray_render_scanline( RAS_VAR_ ey1, x, (TCoord)( ONE_PIXEL - first ), x2, (TCoord)first, 1 );
           ey1 += incr;
           x = x2;
         }
@@ -911,7 +918,7 @@ QT_FT_END_STMNT
         else
           gray_render_scanline( RAS_VAR_ ey1, x,
                                          (TCoord)( ONE_PIXEL - first ), x2,
-                                         (TCoord)first );
+                                         (TCoord)first, 0 );
         x = x2;
 
         ey1 += incr;
@@ -921,7 +928,7 @@ QT_FT_END_STMNT
 
     gray_render_scanline( RAS_VAR_ ey1, x,
                                    (TCoord)( ONE_PIXEL - first ), to_x,
-                                   fy2 );
+                                   fy2, 0 );
 
   End:
     ras.x       = to_x;

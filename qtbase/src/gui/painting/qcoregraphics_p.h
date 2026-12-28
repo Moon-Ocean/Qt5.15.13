@@ -68,6 +68,22 @@
 QT_BEGIN_NAMESPACE
 
 #ifdef Q_OS_MACOS
+class QFontEngine;
+struct QFixed;
+
+// Optional CoreText backend. Each worker owns a bitmap context and reads
+// immutable font data only. Determine the application appearance on the caller.
+struct QMacGlyphBatch
+{
+    struct Worker {
+        QCFType<CGContextRef> bitmap;
+        bool dark;
+    };
+
+    static QString key() { return QStringLiteral("coreTextGlyphBatch"); }
+    QImage (*render)(QFontEngine *, quint32, QFixed, const QTransform &, Worker &);
+};
+
 class QMacGlyphRasterizer
 {
 public:

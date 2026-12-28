@@ -142,7 +142,7 @@ static inline uint16x8_t qvinterpolate_pixel_255(uint16x8_t x, uint16x8_t a, uin
     return qvdiv_255_u16(vaddq_u16(ta, tb), half);
 }
 
-static inline uint16x8_t qvsource_over_u16(uint16x8_t src16, uint16x8_t dst16, uint16x8_t half, uint16x8_t full)
+static inline Q_DECL_UNUSED uint16x8_t qvsource_over_u16(uint16x8_t src16, uint16x8_t dst16, uint16x8_t half, uint16x8_t full)
 {
     const uint16x4_t alpha16_high = vdup_lane_u16(vget_high_u16(src16), 3);
     const uint16x4_t alpha16_low = vdup_lane_u16(vget_low_u16(src16), 3);
@@ -366,6 +366,46 @@ void qt_blend_argb32_on_rgb16_neon(uchar *destPixels, int dbpl,
 }
 #endif
 
+#if defined(Q_PROCESSOR_ARM_64) && Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+namespace {
+// Fuse the shift/add and rounding narrow, keeping qt_div_255's order of operations.
+inline uint8x8_t divideBy255(uint16x8_t product)
+{
+    return vrshrn_n_u16(vsraq_n_u16(product, product, 8), 8);
+}
+
+inline uint8x16_t multiplyBytes(uint8x16_t a, uint8x16_t b)
+{
+    return vcombine_u8(divideBy255(vmull_u8(vget_low_u8(a), vget_low_u8(b))),
+                       divideBy255(vmull_high_u8(a, b)));
+}
+
+template<bool partial>
+inline void blendSourceOver(uint *dst, const uint *src, int width, uint opacity)
+{
+    // Broadcast each pixel's alpha without widening and shuffling its channels.
+    const uint8x16_t indices = {3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15};
+    int i = 0;
+    for (; i <= width - 4; i += 4) {
+        const auto pixels = vld1q_u32(src + i);
+        if (!vmaxvq_u32(pixels))
+            continue;
+        auto s = vreinterpretq_u8_u32(pixels);
+        if (partial)
+            s = multiplyBytes(s, vdupq_n_u8(opacity));
+        const auto inv = vmvnq_u8(vqtbl1q_u8(s, indices));
+        const auto d = vreinterpretq_u8_u32(vld1q_u32(dst + i));
+        vst1q_u32(dst + i, vreinterpretq_u32_u8(vaddq_u8(s, multiplyBytes(d, inv))));
+    }
+    for (; i < width; ++i) {
+        const uint s = partial ? BYTE_MUL(src[i], opacity) : src[i];
+        if (s)
+            dst[i] = s + BYTE_MUL(dst[i], qAlpha(~s));
+    }
+}
+}
+#endif
+
 void qt_blend_argb32_on_argb32_scanline_neon(uint *dest, const uint *src, int length, uint const_alpha)
 {
     if (const_alpha == 255) {
@@ -386,6 +426,18 @@ void qt_blend_argb32_on_argb32_neon(uchar *destPixels, int dbpl,
 {
     const uint *src = (const uint *) srcPixels;
     uint *dst = (uint *) destPixels;
+#if defined(Q_PROCESSOR_ARM_64) && Q_BYTE_ORDER == Q_LITTLE_ENDIAN && !defined(ENABLE_PIXMAN_DRAWHELPERS)
+    if (!const_alpha)
+        return;
+    for (int y = 0; y < h; ++y) {
+        if (const_alpha == 256)
+            blendSourceOver<false>(dst, src, w, 255);
+        else
+            blendSourceOver<true>(dst, src, w, (const_alpha * 255) >> 8);
+        dst = reinterpret_cast<uint *>(reinterpret_cast<uchar *>(dst) + dbpl);
+        src = reinterpret_cast<const uint *>(reinterpret_cast<const uchar *>(src) + sbpl);
+    }
+#else
     uint16x8_t half = vdupq_n_u16(0x80);
     uint16x8_t full = vdupq_n_u16(0xff);
     if (const_alpha == 256) {
@@ -482,6 +534,7 @@ void qt_blend_argb32_on_argb32_neon(uchar *destPixels, int dbpl,
             src = (const quint32 *)(((const uchar *) src) + sbpl);
         }
     }
+#endif
 }
 
 // qblendfunctions.cpp
@@ -849,18 +902,6 @@ extern void QT_FASTCALL comp_func_Multiply(uint *, const uint *, int, uint);
 extern void QT_FASTCALL comp_func_Screen(uint *, const uint *, int, uint);
 
 namespace {
-// Fuse the shift/add and rounding narrow, keeping qt_div_255's order of operations.
-inline uint8x8_t divideBy255(uint16x8_t product)
-{
-    return vrshrn_n_u16(vsraq_n_u16(product, product, 8), 8);
-}
-
-inline uint8x16_t multiplyBytes(uint8x16_t a, uint8x16_t b)
-{
-    return vcombine_u8(divideBy255(vmull_u8(vget_low_u8(a), vget_low_u8(b))),
-                       divideBy255(vmull_high_u8(a, b)));
-}
-
 template<bool inverse, bool partial>
 void applyMask(uint *dst, const uint *src, int length, uint opacity)
 {

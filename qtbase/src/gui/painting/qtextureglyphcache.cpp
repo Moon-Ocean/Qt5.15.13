@@ -323,7 +323,11 @@ void QImageTextureGlyphCache::createTextureData(int width, int height)
 
 void QImageTextureGlyphCache::fillTexture(const Coord &c, glyph_t g, QFixed subPixelPosition)
 {
-    QImage mask = textureMapForGlyph(g, subPixelPosition);
+    storeGlyph(c, textureMapForGlyph(g, subPixelPosition));
+}
+
+void QImageTextureGlyphCache::storeGlyph(const Coord &c, QImage mask)
+{
 
 #ifdef CACHE_DEBUG
     printf("fillTexture of %dx%d at %d,%d in the cache of %dx%d\n", c.w, c.h, c.x, c.y, m_image.width(), m_image.height());
