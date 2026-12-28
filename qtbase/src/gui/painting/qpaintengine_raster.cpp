@@ -3574,20 +3574,30 @@ void QRasterPaintEngine::fill(const QVectorPath &path, const QBrush &brush)
     rasterizeShape(d, path, blend, &s->brushData, s);
 }
 
+static inline bool isIntegralFillRect(const QRectF &r, const QRect &deviceRect)
+{
+    // Bound the coordinates before converting them to int. Fractional edges
+    // still require coverage, even if they are very close to a pixel boundary.
+    return r.isValid() && r.left() >= 0 && r.top() >= 0
+            && r.right() <= deviceRect.right() + 1 && r.bottom() <= deviceRect.bottom() + 1
+            && r.x() == int(r.x()) && r.y() == int(r.y())
+            && r.width() == int(r.width()) && r.height() == int(r.height());
+}
+
 void QRasterPaintEngine::fillRect(const QRectF &r, QSpanData *data)
 {
     Q_D(QRasterPaintEngine);
     QRasterPaintEngineState *s = state();
 
-    // When all fractional edges lie outside the rectangular clip, its
-    // interior needs no edge coverage calculation.
     if (s->flags.antialiased && s->matrix.type() == QTransform::TxTranslate
         && r.isValid() && data->clip && data->clip->hasRectClip && data->fillRect
         && data->type == QSpanData::Solid && data->solidColor.isOpaque()
         && (s->composition_mode == QPainter::CompositionMode_SourceOver
             || s->composition_mode == QPainter::CompositionMode_Source)) {
+        const QRectF translated = r.translated(s->matrix.dx(), s->matrix.dy());
         const auto &clip = data->clip->clipRect;
-        if (!clip.isEmpty() && r.translated(s->matrix.dx(), s->matrix.dy()).contains(QRectF(clip))) {
+        // Fractional edges outside the clip do not affect its interior.
+        if (!clip.isEmpty() && translated.contains(QRectF(clip))) {
             auto *rb = data->rasterBuffer;
             if (qint64(clip.width()) * clip.height() >= 1024 * 1024) {
                 fillRect_normalized(clip, data, d);
@@ -3599,12 +3609,15 @@ void QRasterPaintEngine::fillRect(const QRectF &r, QSpanData *data)
                 return;
             }
         }
+        // For partial fills, test alignment after applying the translation.
+        if (s->composition_mode == QPainter::CompositionMode_SourceOver
+            && isIntegralFillRect(translated, d->deviceRect)) {
+            fillRect_normalized(translated.toRect(), data, d);
+            return;
+        }
     }
     if (s->flags.antialiased && s->matrix.type() == QTransform::TxNone
-            && r.isValid() && r.left() >= 0 && r.top() >= 0
-            && r.right() <= d->deviceRect.right() + 1 && r.bottom() <= d->deviceRect.bottom() + 1
-            && r.x() == int(r.x()) && r.y() == int(r.y())
-            && r.width() == int(r.width()) && r.height() == int(r.height())) {
+            && isIntegralFillRect(r, d->deviceRect)) {
         fillRect_normalized(r.toRect(), data, d);
         return;
     }
