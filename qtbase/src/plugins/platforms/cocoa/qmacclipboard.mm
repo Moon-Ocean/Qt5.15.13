@@ -41,14 +41,16 @@
 #include <QtGui/qclipboard.h>
 #include <QtGui/qguiapplication.h>
 #include <QtGui/qbitmap.h>
+#include <QtGui/qimagereader.h>
+#include <QtCore/qbuffer.h>
 #include <QtCore/qdatetime.h>
 #include <QtCore/qdebug.h>
-#include <QtGui/qguiapplication.h>
 #include <QtGui/qevent.h>
 #include <QtCore/qurl.h>
 #include <stdlib.h>
 #include <string.h>
 #include "qcocoahelpers.h"
+#include <limits>
 #include <type_traits>
 
 QT_BEGIN_NAMESPACE
@@ -73,6 +75,37 @@ OSStatus PasteboardGetItemCountSafe(PasteboardRef paste, ItemCount *cnt)
     if (std::make_signed<ItemCount>::type(*cnt) < 0)
         *cnt = 0;
     return result;
+}
+
+// Drawing a pasteboard CGImage into a bitmap can leave a full-size copy in
+// CoreGraphics' image cache long after the clipboard and the QImage are gone.
+QImage decodePasteboardImage(CFDataRef data, const char *format)
+{
+    const CFIndex size = CFDataGetLength(data);
+    if (size <= 0 || size > std::numeric_limits<int>::max())
+        return QImage();
+
+    QByteArray bytes = QByteArray::fromRawCFData(data);
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer, format);
+    reader.setAutoDetectImageFormat(false);
+    reader.setAutoTransform(false); // Match CGImageSourceCreateImageAtIndex for oriented TIFFs.
+    return reader.read().convertToFormat(QImage::Format_ARGB32_Premultiplied);
+}
+
+QImage readNativePng(PasteboardRef paste, PasteboardItemID id)
+{
+    // Only request an original PNG. Asking macOS to synthesize one from
+    // another flavor would introduce an extra decode and encode.
+    PasteboardFlavorFlags flags;
+    const CFStringRef png = CFSTR("public.png");
+    QCFType<CFDataRef> data;
+    if (PasteboardGetItemFlavorFlags(paste, id, png, &flags) == noErr
+            && !(flags & kPasteboardFlavorSystemTranslated)
+            && PasteboardCopyItemFlavorData(paste, id, png, &data) == noErr && data)
+        return decodePasteboardImage(data, "png");
+    return QImage();
 }
 } // namespace
 
@@ -504,12 +537,22 @@ QMacPasteboard::retrieveData(const QString &format, QVariant::Type) const
                     return str;
             }
 
+            const bool singleClipboardImage = mime_type == QMacInternalPasteboardMime::MIME_CLIP && cnt == 1
+                    && format == QLatin1String("application/x-qt-image")
+                    && c_flavor == QLatin1String("public.tiff")
+                    && c->convertorName() == QLatin1String("Tiff");
             QVariant ret;
             QList<QByteArray> retList;
             for (uint index = 1; index <= cnt; ++index) {
                 PasteboardItemID id;
                 if (PasteboardGetItemIdentifier(paste, index, &id) != noErr)
                     continue;
+
+                if (singleClipboardImage) {
+                    const QImage image = readNativePng(paste, id);
+                    if (!image.isNull())
+                        return image;
+                }
 
                 QCFType<CFArrayRef> types;
                 if (PasteboardCopyItemFlavors(paste, id, &types ) != noErr)
@@ -520,13 +563,20 @@ QMacPasteboard::retrieveData(const QString &format, QVariant::Type) const
                     CFStringRef flavor = static_cast<CFStringRef>(CFArrayGetValueAtIndex(types, i));
                     if (c_flavor == QString::fromCFString(flavor)) {
                         QCFType<CFDataRef> macBuffer;
-                        if (PasteboardCopyItemFlavorData(paste, id, flavor, &macBuffer) == noErr) {
-                            QByteArray buffer((const char *)CFDataGetBytePtr(macBuffer), CFDataGetLength(macBuffer));
+                        if (PasteboardCopyItemFlavorData(paste, id, flavor, &macBuffer) == noErr && macBuffer) {
+                            if (CFDataGetLength(macBuffer) > std::numeric_limits<int>::max())
+                                continue;
+                            if (singleClipboardImage) {
+                                // The TIFF plugin is optional. Keep the ImageIO converter as fallback.
+                                const QImage image = decodePasteboardImage(macBuffer, "tiff");
+                                if (!image.isNull())
+                                    return image;
+                            }
+                            QByteArray buffer = QByteArray::fromCFData(macBuffer);
                             if (!buffer.isEmpty()) {
 #ifdef DEBUG_PASTEBOARD
                                 qDebug("  - %s [%s] (%s)", qPrintable(format), qPrintable(QString::fromNSString(flavor)), qPrintable(c->convertorName()));
 #endif
-                                buffer.detach(); //detach since we release the macBuffer
                                 retList.append(buffer);
                                 break; //skip to next element
                             }

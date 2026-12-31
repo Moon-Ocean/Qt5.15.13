@@ -3,7 +3,10 @@ SOURCES  += ../tst_qclipboard.cpp
 TARGET = ../tst_qclipboard
 QT += testlib
 
-osx: LIBS += -framework AppKit
+osx {
+    QT += core-private
+    LIBS += -framework AppKit -framework ApplicationServices -framework ImageIO
+}
 
 win32 {
   CONFIG(debug, debug|release) {

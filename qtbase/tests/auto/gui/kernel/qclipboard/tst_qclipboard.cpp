@@ -36,6 +36,12 @@
 #include <QtGui/QImage>
 #include <QtGui/QColor>
 #include "../../../shared/platformclipboard.h"
+#ifdef Q_OS_MACOS
+#include <QtCore/private/qcore_mac_p.h>
+#include <QtGui/QImageReader>
+#include <ApplicationServices/ApplicationServices.h>
+#include <ImageIO/ImageIO.h>
+#endif
 
 class tst_QClipboard : public QObject
 {
@@ -47,6 +53,10 @@ private slots:
 #if defined(Q_OS_WIN) || defined(Q_OS_MAC) || defined(Q_OS_QNX)
     void copy_exit_paste();
     void copyImage();
+#endif
+#ifdef Q_OS_MACOS
+    void pasteImageFlavors_data();
+    void pasteImageFlavors();
 #endif
     void capabilityFunctions();
     void modes();
@@ -302,6 +312,68 @@ void tst_QClipboard::copyImage()
 }
 
 #endif // Q_OS_WIN || Q_OS_MAC || Q_OS_QNX
+
+#ifdef Q_OS_MACOS
+void tst_QClipboard::pasteImageFlavors_data()
+{
+    QTest::addColumn<bool>("png");
+    QTest::addColumn<bool>("tiff");
+    QTest::addColumn<bool>("corruptPng");
+    QTest::newRow("png") << true << false << false;
+    QTest::newRow("tiff") << false << true << false;
+    QTest::newRow("prefer-png") << true << true << false;
+    QTest::newRow("fallback-tiff") << true << true << true;
+}
+
+void tst_QClipboard::pasteImageFlavors()
+{
+    QFETCH(bool, png);
+    QFETCH(bool, tiff);
+    QFETCH(bool, corruptPng);
+    if (!PlatformClipboard::isAvailable() || QGuiApplication::platformName() != QLatin1String("cocoa"))
+        QSKIP("Requires the native Cocoa clipboard");
+    if (png && !corruptPng && !QImageReader::supportedImageFormats().contains("png"))
+        QSKIP("Requires a PNG reader");
+
+    // Write native flavors directly so the clipboard cannot return a cached QMimeData.
+    QCFType<PasteboardRef> board;
+    QCOMPARE(PasteboardCreate(kPasteboardClipboard, &board), OSStatus(noErr));
+    QCOMPARE(PasteboardClear(board), OSStatus(noErr));
+    PasteboardSynchronize(board);
+    // Use ImageIO to write the fixtures so we can also test without the optional TIFF plugin.
+    const auto put = [board](CFStringRef flavor, const QImage &image) {
+        QCFType<CFMutableDataRef> data = CFDataCreateMutable(nullptr, 0);
+        if (image.isNull()) {
+            CFDataAppendBytes(data, reinterpret_cast<const UInt8 *>("invalid"), 7);
+        } else {
+            QCFType<CGImageRef> cgImage = image.toCGImage();
+            QCFType<CGImageDestinationRef> dest = CGImageDestinationCreateWithData(data, flavor, 1, nullptr);
+            if (!cgImage || !dest)
+                return false;
+            CGImageDestinationAddImage(dest, cgImage, nullptr);
+            if (!CGImageDestinationFinalize(dest))
+                return false;
+        }
+        return PasteboardPutItemFlavor(board, reinterpret_cast<PasteboardItemID>(1),
+                                       flavor, data, kPasteboardFlavorNoFlags) == noErr;
+    };
+
+    QImage image(3, 2, QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::blue);
+    if (tiff)
+        QVERIFY(put(CFSTR("public.tiff"), image));
+    if (corruptPng) {
+        QVERIFY(put(CFSTR("public.png"), QImage()));
+    } else if (png) {
+        image.fill(Qt::transparent);
+        image.setPixelColor(2, 1, QColor(255, 0, 0, 128));
+        QVERIFY(put(CFSTR("public.png"), image));
+    }
+    const QImage pasted = QGuiApplication::clipboard()->image();
+    QCOMPARE(pasted.format(), QImage::Format_ARGB32_Premultiplied);
+    QCOMPARE(pasted, image);
+}
+#endif
 
 void tst_QClipboard::setMimeData()
 {
