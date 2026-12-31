@@ -30,6 +30,10 @@
 #include <qcursor.h>
 #include <qpixmap.h>
 #include <qbitmap.h>
+#ifdef Q_OS_MACOS
+#include <qguiapplication.h>
+#include <qwindow.h>
+#endif
 
 class tst_QCursor : public QObject
 {
@@ -37,6 +41,9 @@ class tst_QCursor : public QObject
 
 private slots:
     void equality();
+#ifdef Q_OS_MACOS
+    void releaseBitmapCursorOnWindowDestruction();
+#endif
 };
 
 #define VERIFY_EQUAL(lhs, rhs) \
@@ -121,6 +128,35 @@ void tst_QCursor::equality()
 
 #undef VERIFY_EQUAL
 #undef VERIFY_DIFFERENT
+
+#ifdef Q_OS_MACOS
+void tst_QCursor::releaseBitmapCursorOnWindowDestruction()
+{
+    if (QGuiApplication::platformName() != QLatin1String("cocoa"))
+        QSKIP("Requires the Cocoa platform plugin");
+
+    // The native cursor's CGImage shares the bitmap's storage.
+    QImage image;
+    {
+        QMacAutoReleasePool pool;
+        QPixmap bitmap(23, 23);
+        bitmap.fill(Qt::black);
+        image = bitmap.toImage();
+        QWindow window;
+        window.create();
+        window.setCursor(QCursor(bitmap));
+    }
+    QVERIFY(!image.isDetached());
+
+    // Replace the last bitmap cursor cached by QCocoaCursor.
+    QWindow other;
+    other.create();
+    QPixmap replacement(16, 16);
+    replacement.fill(Qt::white);
+    other.setCursor(QCursor(replacement));
+    QTRY_VERIFY(image.isDetached());
+}
+#endif
 
 QTEST_MAIN(tst_QCursor)
 #include "tst_qcursor.moc"
