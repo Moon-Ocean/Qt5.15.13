@@ -24,6 +24,11 @@ fi
 
 cd ..
 
+if [ ! -f ./upload_debug_symbols.py ]; then
+    echo "编译完成，未找到本地 upload_debug_symbols.py，已跳过上传调试符号。"
+    exit 0
+fi
+
 read -p "编译完成，是否上传调试符号？[y/N] " upload_answer
 case "$upload_answer" in
     [Yy]|[Yy][Ee][Ss])

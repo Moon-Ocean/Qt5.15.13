@@ -273,3 +273,4 @@ buildDir
 buildDir_del
 buildUniversal
 __pycache__/
+/upload_debug_symbols.py
