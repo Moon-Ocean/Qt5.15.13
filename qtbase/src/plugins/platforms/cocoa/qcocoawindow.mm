@@ -60,6 +60,7 @@
 
 #include <AppKit/AppKit.h>
 #include <QuartzCore/QuartzCore.h>
+#include <objc/runtime.h>
 
 #include <QDebug>
 
@@ -208,6 +209,13 @@ QCocoaWindow::~QCocoaWindow()
             vulcanInstance->destroySurface(m_vulkanSurface);
 #endif
     }
+
+    // AppKit may retain the detached view after the platform window is gone.
+    // Only discard the last surface installed by QCALayerBackingStore.
+    id surface = objc_loadWeak(&m_lastBackingSurface);
+    objc_storeWeak(&m_lastBackingSurface, nil);
+    if (surface && !isForeignWindow() && m_view.layer.contents == surface)
+        m_view.layer.contents = nil;
 
     [m_view release];
     [m_nsWindow close];

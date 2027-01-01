@@ -46,6 +46,7 @@
 #include <QtGui/qpainter.h>
 
 #include <QuartzCore/CATransaction.h>
+#include <objc/runtime.h>
 
 QT_BEGIN_NAMESPACE
 
@@ -535,7 +536,8 @@ void QCALayerBackingStore::flush(QWindow *flushedWindow, const QRegion &region, 
 
     QMacAutoReleasePool pool;
 
-    NSView *flushedView = static_cast<QCocoaWindow *>(flushedWindow->handle())->view();
+    auto *platformWindow = static_cast<QCocoaWindow *>(flushedWindow->handle());
+    NSView *flushedView = platformWindow->view();
 
     // If the backingstore is just flushed, without being painted to first, then we may
     // end in a situation where the backingstore is flushed to a layer with a different
@@ -582,6 +584,7 @@ void QCALayerBackingStore::flush(QWindow *flushedWindow, const QRegion &region, 
     qCInfo(lcQpaBackingStore) << "Flushing" << backBufferSurface
         << "to" << flushedView.layer << "of" << flushedView;
 
+    objc_storeWeak(&platformWindow->m_lastBackingSurface, backBufferSurface);
     flushedView.layer.contents = backBufferSurface;
 
     // Since we may receive multiple flushes before a new frame is started, we do not

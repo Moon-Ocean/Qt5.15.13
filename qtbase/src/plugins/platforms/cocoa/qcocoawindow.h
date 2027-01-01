@@ -243,6 +243,7 @@ public: // for QNSView
 
     NSView *m_view;
     QCocoaNSWindow *m_nsWindow;
+    id m_lastBackingSurface = nil; // Zeroing weak reference managed by objc_storeWeak.
 
     Qt::WindowStates m_lastReportedWindowState;
     Qt::WindowModality m_windowModality;
